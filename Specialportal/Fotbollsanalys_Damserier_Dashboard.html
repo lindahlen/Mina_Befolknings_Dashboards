@@ -135,9 +135,15 @@
             <div id="sasongFiltersContainer" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mb-2 bg-gray-50 p-4 rounded-lg border border-gray-200 items-end transition-opacity">
                 <div class="sm:col-span-2 lg:col-span-2">
                     <label class="block text-sm font-medium text-gray-700 mb-1">Välj Säsong</label>
-                    <select id="sasongYear" class="w-full border-gray-300 rounded-md p-2 border font-medium" onchange="renderSasong()">
-                        <option value="Alla">-- Alla Säsonger --</option>
-                    </select>
+                    <div class="flex items-center gap-1">
+                        <!-- Vänsterpil: +1 går nedåt i listan (äldre år) -->
+                        <button class="bg-gray-200 hover:bg-gray-300 text-gray-700 font-bold py-2 px-3 rounded border border-gray-300 transition-colors" onclick="stepSeason(1)" title="Föregående säsong (Äldre)">◄</button>
+                        <select id="sasongYear" class="w-full border-gray-300 rounded-md p-2 border font-medium flex-grow" onchange="renderSasong()">
+                            <option value="Alla">-- Alla Säsonger --</option>
+                        </select>
+                        <!-- Högerpil: -1 går uppåt i listan (nyare år) -->
+                        <button class="bg-gray-200 hover:bg-gray-300 text-gray-700 font-bold py-2 px-3 rounded border border-gray-300 transition-colors" onclick="stepSeason(-1)" title="Nästa säsong (Nyare)">►</button>
+                    </div>
                 </div>
                 <div class="sm:col-span-2 lg:col-span-2">
                     <label class="block text-sm font-medium text-gray-700 mb-1">Specifikt Lag (Följ historik)</label>
@@ -173,6 +179,7 @@
                     <span class="flex items-center"><span class="text-yellow-500 font-bold text-lg mr-1 leading-none">&#9733;</span> Första Säsongen</span>
                     <span class="flex items-center"><span class="text-red-500 font-bold text-lg mr-1 leading-none">*</span> Nytt Alias</span>
                     <span class="flex items-center"><span class="text-blue-500 font-bold text-lg mr-1 leading-none">*</span> Återtaget Alias</span>
+                    <span class="flex items-center"><span class="text-yellow-600 text-[14px] mr-1 leading-none">👑</span> Regerande Mästare</span>
                     <span class="flex items-center"><span class="text-red-600 font-bold text-lg mr-1 leading-none">!</span> Oväntat Inträde</span>
                     <span class="flex items-center"><span class="w-3 h-3 rounded bg-yellow-200 border border-yellow-400 inline-block mr-1 ml-2"></span> SM-Guld</span>
                     <span class="flex items-center"><span class="w-3 h-3 rounded bg-purple-100 border border-purple-300 inline-block mr-1 ml-2"></span> Seriesegrare (Kvar)</span>
@@ -1011,23 +1018,15 @@
             },
             'distrikt': {
                 'abs': [
-                    {id: 'p_max', text: 'Flest Poäng Totalt'},
-                    {id: 'gj_max', text: 'Flest Gjorda Mål Totalt'},
-                    {id: 'lag_max', text: 'Flest Unika Lag i Systemet'}
+                    {id: 'dist_maraton', text: 'Maratontabell per Distrikt (Klicka för att fälla ut lag)'}
                 ],
-                'kvot': [
-                    {id: 'p_snitt_max', text: 'Bäst Poängsnitt (/match)'}
-                ]
+                'kvot': []
             },
             'kommun': {
                 'abs': [
-                    {id: 'p_max', text: 'Flest Poäng Totalt'},
-                    {id: 'gj_max', text: 'Flest Gjorda Mål Totalt'},
-                    {id: 'lag_max', text: 'Flest Unika Lag i Systemet'}
+                    {id: 'komm_maraton', text: 'Maratontabell per Kommun (Klicka för att fälla ut lag)'}
                 ],
-                'kvot': [
-                    {id: 'p_snitt_max', text: 'Bäst Poängsnitt (/match)'}
-                ]
+                'kvot': []
             }
         };
 
@@ -1614,6 +1613,26 @@
                     </tr>
                 `;
 
+                // --- NYTT: Hitta alla guldvinnare så att vi vet vilka som är regerande ---
+                let championPerSasnr = {};
+                completedMatchData.forEach(r => {
+                    let s = parseInt(r.Säsnr);
+                    if (s && !championPerSasnr[s]) {
+                        if (typeof useSMVinnare !== 'undefined' && useSMVinnare && r.SM_vinnare) {
+                            let smv = String(r.SM_vinnare).trim();
+                            if (smv !== '..' && smv !== 'nan' && smv !== '') {
+                                championPerSasnr[s] = smv; // Officiell SM-vinnare
+                            }
+                        } else {
+                            let n = parseFloat(r.Nivå);
+                            let p = parseInt(String(r.Plac).replace(/\D/g, ''));
+                            if (n === 1 && p === 1) {
+                                championPerSasnr[s] = String(r.Analys_Lagnamn).trim(); // Fallback för grundserie
+                            }
+                        }
+                    }
+                });
+
                 let tbody = '';
                 data.forEach(d => {
                     try {
@@ -1636,10 +1655,22 @@
                         } else {
                             if (d_Niva === 1 && placNum === 1) isGuld = true;
                         }
+
+                        // --- NYTT: Kolla om de vann guld FÖRRA ÅRET (Regerande Mästare) ---
+                        let isRegerande = false;
+                        let prevChamp = championPerSasnr[currSasnr - 1]; // Slå upp förra årets vinnare
+                        if (prevChamp) {
+                            if (d.Analys_Lagnamn === prevChamp || d.Standard_Lagnamn === prevChamp || d['Laget i tabell'] === prevChamp) {
+                                isRegerande = true;
+                            }
+                        }
                         
                         if(d.AliasBadge === 'first_ever') lagDisplay += ` <span class="text-yellow-500 font-bold text-lg leading-none ml-1" title="Lagets absolut första säsong i systemet">&#9733;</span>`;
                         else if(d.AliasBadge === 'new_alias') lagDisplay += ` <span class="text-red-500 font-bold text-lg leading-none ml-1" title="Nytt alias/namn">*</span>`;
                         else if(d.AliasBadge === 'reverted') lagDisplay += ` <span class="text-blue-500 font-bold text-lg leading-none ml-1" title="Återtaget alias/namn">*</span>`;
+
+                        // --- NYTT: RITA UT KUNGAKRONAN ---
+                        if (isRegerande) lagDisplay += ` <span class="text-yellow-600 text-[14px] leading-none ml-1 drop-shadow-sm" title="Regerande Svenska Mästare">👑</span>`;
 
                         // --- NYTT: SM-GULD BRICKA ---
                         if (isGuld) lagDisplay += ` <span class="ml-2 px-1.5 py-0.5 rounded bg-yellow-400 text-yellow-900 text-[10px] font-bold border border-yellow-500 shadow-sm" title="Svenska Mästare">SM-GULD 🏆</span>`;
@@ -1660,7 +1691,7 @@
                         
                         if (d.ExitBadge === 'unexp_out') {
                             placDisplay = `<span>${d.Plac} <span class="warn-badge text-red-600 font-bold" title="Laget försvann oväntat ur systemet året efter">⚠️</span></span>`;
-                            rowClass += " hover:bg-red-50" + (placNum === 1 ? " font-bold" : "");
+                            rowClass += " row-relegated" + (placNum === 1 ? " font-bold" : "");
                         } else if (d.ExitBadge === 'normal_out') {
                             placDisplay = `<span>${d.Plac} <span class="rel-badge text-gray-500 font-bold" title="Nedflyttad ur det nationella systemet">▼</span></span>`;
                             rowClass += " row-relegated" + (placNum === 1 ? " font-bold" : "");
@@ -1722,6 +1753,18 @@
                 document.getElementById('sasongCounter').innerText = `Hittade ${data.length} rader utifrån valda filter.`;
             } catch(e) {
                 console.error("Fatal error in renderSasong:", e);
+            }
+        }
+
+        // Funktion för att bläddra i säsongs-rullistan med pilarna
+        function stepSeason(direction) {
+            let select = document.getElementById('sasongYear');
+            let newIndex = select.selectedIndex + direction;
+            
+            // Kontrollera att vi inte försöker stega utanför listans alternativ
+            if (newIndex >= 0 && newIndex < select.options.length) {
+                select.selectedIndex = newIndex;
+                renderSasong(); // Ladda om tabellen med den nya säsongen
             }
         }
 
@@ -3286,6 +3329,214 @@
                         `;
                     });
                 }
+                // MARATONTABELL PER DISTRIKT MED UTFÄLLBARA LAG (OCH KOMMUN)
+                else if (cat === 'distrikt') {
+                    let distData = {};
+
+                    completedMatchData.forEach(d => {
+                        if (level !== 'Alla' && String(d.Nivå).trim() !== level) return;
+
+                        let dist = (d.Distrikt && d.Distrikt !== 'nan' && String(d.Distrikt).trim() !== '') ? String(d.Distrikt).trim() : 'Okänt Distrikt';
+                        let lagKey = String(d.Analys_Lagnamn).trim(); // Datorns inre unika nyckel för laget
+                        let kommun = (d.Kommun && d.Kommun !== 'nan') ? String(d.Kommun).trim() : '';
+
+                        // Hämta det mest moderna namnet: Använd Standard_Lagnamn i första hand, annars det för raden aktuella
+                        let latestName = (d.Standard_Lagnamn && String(d.Standard_Lagnamn).trim() !== '' && String(d.Standard_Lagnamn).trim() !== 'nan') 
+                            ? String(d.Standard_Lagnamn).trim() 
+                            : (d['Laget i tabell'] ? String(d['Laget i tabell']).trim() : lagKey);
+
+                        // Skapa distriktet om det inte finns
+                        if (!distData[dist]) {
+                            distData[dist] = { Sp: 0, V: 0, O: 0, F: 0, Gj: 0, In: 0, P: 0, teams: {} };
+                        }
+
+                        // Skapa laget inuti distriktet om det inte finns
+                        if (!distData[dist].teams[lagKey]) {
+                            distData[dist].teams[lagKey] = { Sp: 0, V: 0, O: 0, F: 0, Gj: 0, In: 0, P: 0, kommun: kommun, displayNamn: latestName };
+                        }
+
+                        // VIKTIGT: Eftersom koden loopar kronologiskt framåt, skriver vi över displayNamn 
+                        // och kommun varje gång. Då kommer alltid det senast kända (modernaste) värdet att gälla!
+                        distData[dist].teams[lagKey].displayNamn = latestName;
+                        if (kommun) distData[dist].teams[lagKey].kommun = kommun;
+
+                        let sp = parseInt(d.Sp) || 0; let v = parseInt(d.V) || 0; let o = parseInt(d.O) || 0; let f = parseInt(d.F) || 0;
+                        let gj = parseInt(d.Gjorda) || 0; let inM = parseInt(d.Insl) || 0; let p = parseInt(d.P) || 0;
+
+                        // Addera statistik till Distriktet
+                        distData[dist].Sp += sp; distData[dist].V += v; distData[dist].O += o;
+                        distData[dist].F += f; distData[dist].Gj += gj; distData[dist].In += inM;
+                        distData[dist].P += p;
+
+                        // Addera statistik till Laget
+                        distData[dist].teams[lagKey].Sp += sp; distData[dist].teams[lagKey].V += v;
+                        distData[dist].teams[lagKey].O += o; distData[dist].teams[lagKey].F += f;
+                        distData[dist].teams[lagKey].Gj += gj; distData[dist].teams[lagKey].In += inM;
+                        distData[dist].teams[lagKey].P += p;
+                    });
+
+                    // Konvertera till array och sortera distrikten
+                    let distArr = Object.keys(distData).map(k => { return { distrikt: k, ...distData[k] }; });
+                    distArr.sort((a, b) => b.P - a.P || (b.Gj - b.In) - (a.Gj - a.In) || b.Gj - a.Gj);
+
+                    htmlHead = `<tr>
+                        <th class="px-4 py-3 text-left">Distrikt <span class="text-xs font-normal text-gray-500">(Klicka för att se lag)</span></th>
+                        <th class="px-4 py-3 text-center">Sp</th><th class="px-4 py-3 text-center">V</th>
+                        <th class="px-4 py-3 text-center">O</th><th class="px-4 py-3 text-center">F</th>
+                        <th class="px-4 py-3 text-center">Gj-In</th><th class="px-4 py-3 text-center">+/-</th>
+                        <th class="px-4 py-3 text-center font-bold text-gray-900">P</th>
+                    </tr>`;
+
+                    distArr.forEach((d, dIndex) => {
+                        let dId = 'dist_' + dIndex;
+                        let diff = d.Gj - d.In;
+                        let diffStr = diff > 0 ? '+' + diff : diff;
+
+                        // RADEN FÖR DISTRIKTET
+                        htmlBody += `<tr class="bg-gray-200 border-b border-gray-300 hover:bg-gray-300 cursor-pointer transition-colors" onclick="toggleDistrict('${dId}')">
+                            <td class="px-4 py-2 font-bold text-gray-800 flex items-center select-none">
+                                <span id="icon_${dId}" class="mr-2 text-blue-800 w-5 font-mono font-bold">[+]</span> ${d.distrikt}
+                            </td>
+                            <td class="px-4 py-2 text-center font-semibold">${d.Sp}</td>
+                            <td class="px-4 py-2 text-center">${d.V}</td>
+                            <td class="px-4 py-2 text-center">${d.O}</td>
+                            <td class="px-4 py-2 text-center">${d.F}</td>
+                            <td class="px-4 py-2 text-center">${d.Gj} - ${d.In}</td>
+                            <td class="px-4 py-2 text-center">${diffStr}</td>
+                            <td class="px-4 py-2 text-center font-bold text-blue-900">${d.P}</td>
+                        </tr>`;
+
+                        // Sortera lagen i distriktet
+                        let teamArr = Object.keys(d.teams).map(k => { return { lagKey: k, ...d.teams[k] }; });
+                        teamArr.sort((a, b) => b.P - a.P || (b.Gj - b.In) - (a.Gj - a.In) || b.Gj - a.Gj);
+
+                        // RADERNA FÖR LAGEN
+                        teamArr.forEach(t => {
+                            let tDiff = t.Gj - t.In;
+                            let tDiffStr = tDiff > 0 ? '+' + tDiff : tDiff;
+                            
+                            let geoText = (t.kommun && t.kommun !== d.distrikt) ? ` <span class="text-[10px] text-gray-400 font-normal ml-2">(${t.kommun})</span>` : '';
+
+                            htmlBody += `<tr class="bg-white border-b border-gray-100 hover:bg-blue-50 transition-colors hidden ${dId}_child">
+                                <td class="px-4 py-2 pl-12 font-semibold text-blue-600 hover:text-blue-800 cursor-pointer" onclick="showTeamHistory('${t.lagKey}', 'topp')">
+                                    ${t.displayNamn}${geoText}
+                                </td>
+                                <td class="px-4 py-2 text-center text-sm">${t.Sp}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.V}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.O}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.F}</td>
+                                <td class="px-4 py-2 text-center text-sm text-gray-500">${t.Gj} - ${t.In}</td>
+                                <td class="px-4 py-2 text-center text-sm text-gray-500">${tDiffStr}</td>
+                                <td class="px-4 py-2 text-center font-bold text-gray-700">${t.P}</td>
+                            </tr>`;
+                        });
+                    });
+                    
+                    results = distArr; 
+                }
+                // ==========================================
+                // MARATONTABELL PER KOMMUN MED UTFÄLLBARA LAG
+                // ==========================================
+                else if (cat === 'kommun') {
+                    let kommunData = {};
+
+                    completedMatchData.forEach(d => {
+                        if (level !== 'Alla' && String(d.Nivå).trim() !== level) return;
+
+                        let kommun = (d.Kommun && d.Kommun !== 'nan' && String(d.Kommun).trim() !== '') ? String(d.Kommun).trim() : 'Okänd Kommun';
+                        let lagKey = String(d.Analys_Lagnamn).trim();
+                        let dist = (d.Distrikt && d.Distrikt !== 'nan') ? String(d.Distrikt).trim() : '';
+
+                        // Hämta det modernaste namnet
+                        let latestName = (d.Standard_Lagnamn && String(d.Standard_Lagnamn).trim() !== '' && String(d.Standard_Lagnamn).trim() !== 'nan') 
+                            ? String(d.Standard_Lagnamn).trim() 
+                            : (d['Laget i tabell'] ? String(d['Laget i tabell']).trim() : lagKey);
+
+                        if (!kommunData[kommun]) {
+                            kommunData[kommun] = { Sp: 0, V: 0, O: 0, F: 0, Gj: 0, In: 0, P: 0, teams: {} };
+                        }
+
+                        if (!kommunData[kommun].teams[lagKey]) {
+                            kommunData[kommun].teams[lagKey] = { Sp: 0, V: 0, O: 0, F: 0, Gj: 0, In: 0, P: 0, distrikt: dist, displayNamn: latestName };
+                        }
+
+                        // Skriv över med senast kända namn och distrikt
+                        kommunData[kommun].teams[lagKey].displayNamn = latestName;
+                        if (dist) kommunData[kommun].teams[lagKey].distrikt = dist;
+
+                        let sp = parseInt(d.Sp) || 0; let v = parseInt(d.V) || 0; let o = parseInt(d.O) || 0; let f = parseInt(d.F) || 0;
+                        let gj = parseInt(d.Gjorda) || 0; let inM = parseInt(d.Insl) || 0; let p = parseInt(d.P) || 0;
+
+                        kommunData[kommun].Sp += sp; kommunData[kommun].V += v; kommunData[kommun].O += o;
+                        kommunData[kommun].F += f; kommunData[kommun].Gj += gj; kommunData[kommun].In += inM;
+                        kommunData[kommun].P += p;
+
+                        kommunData[kommun].teams[lagKey].Sp += sp; kommunData[kommun].teams[lagKey].V += v;
+                        kommunData[kommun].teams[lagKey].O += o; kommunData[kommun].teams[lagKey].F += f;
+                        kommunData[kommun].teams[lagKey].Gj += gj; kommunData[kommun].teams[lagKey].In += inM;
+                        kommunData[kommun].teams[lagKey].P += p;
+                    });
+
+                    // Sortera kommunerna
+                    let kommArr = Object.keys(kommunData).map(k => { return { kommun: k, ...kommunData[k] }; });
+                    kommArr.sort((a, b) => b.P - a.P || (b.Gj - b.In) - (a.Gj - a.In) || b.Gj - a.Gj);
+
+                    htmlHead = `<tr>
+                        <th class="px-4 py-3 text-left">Kommun <span class="text-xs font-normal text-gray-500">(Klicka för att se lag)</span></th>
+                        <th class="px-4 py-3 text-center">Sp</th><th class="px-4 py-3 text-center">V</th>
+                        <th class="px-4 py-3 text-center">O</th><th class="px-4 py-3 text-center">F</th>
+                        <th class="px-4 py-3 text-center">Gj-In</th><th class="px-4 py-3 text-center">+/-</th>
+                        <th class="px-4 py-3 text-center font-bold text-gray-900">P</th>
+                    </tr>`;
+
+                    kommArr.forEach((k, kIndex) => {
+                        let kId = 'komm_' + kIndex;
+                        let diff = k.Gj - k.In;
+                        let diffStr = diff > 0 ? '+' + diff : diff;
+
+                        // RADEN FÖR KOMMUNEN (Återanvänder din befintliga toggleDistrict-funktion eftersom den fungerar på alla ID:n)
+                        htmlBody += `<tr class="bg-gray-200 border-b border-gray-300 hover:bg-gray-300 cursor-pointer transition-colors" onclick="toggleDistrict('${kId}')">
+                            <td class="px-4 py-2 font-bold text-gray-800 flex items-center select-none">
+                                <span id="icon_${kId}" class="mr-2 text-blue-800 w-5 font-mono font-bold">[+]</span> ${k.kommun}
+                            </td>
+                            <td class="px-4 py-2 text-center font-semibold">${k.Sp}</td>
+                            <td class="px-4 py-2 text-center">${k.V}</td>
+                            <td class="px-4 py-2 text-center">${k.O}</td>
+                            <td class="px-4 py-2 text-center">${k.F}</td>
+                            <td class="px-4 py-2 text-center">${k.Gj} - ${k.In}</td>
+                            <td class="px-4 py-2 text-center">${diffStr}</td>
+                            <td class="px-4 py-2 text-center font-bold text-blue-900">${k.P}</td>
+                        </tr>`;
+
+                        // Sortera lagen i kommunen
+                        let teamArr = Object.keys(k.teams).map(t => { return { lagKey: t, ...k.teams[t] }; });
+                        teamArr.sort((a, b) => b.P - a.P || (b.Gj - b.In) - (a.Gj - a.In) || b.Gj - a.Gj);
+
+                        // RADERNA FÖR LAGEN
+                        teamArr.forEach(t => {
+                            let tDiff = t.Gj - t.In;
+                            let tDiffStr = tDiff > 0 ? '+' + tDiff : tDiff;
+                            
+                            // Visar distriktet i grått för kontext
+                            let geoText = (t.distrikt) ? ` <span class="text-[10px] text-gray-400 font-normal ml-2">(${t.distrikt})</span>` : '';
+
+                            htmlBody += `<tr class="bg-white border-b border-gray-100 hover:bg-blue-50 transition-colors hidden ${kId}_child">
+                                <td class="px-4 py-2 pl-12 font-semibold text-blue-600 hover:text-blue-800 cursor-pointer" onclick="showTeamHistory('${t.lagKey}', 'topp')">
+                                    ${t.displayNamn}${geoText}
+                                </td>
+                                <td class="px-4 py-2 text-center text-sm">${t.Sp}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.V}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.O}</td>
+                                <td class="px-4 py-2 text-center text-sm">${t.F}</td>
+                                <td class="px-4 py-2 text-center text-sm text-gray-500">${t.Gj} - ${t.In}</td>
+                                <td class="px-4 py-2 text-center text-sm text-gray-500">${tDiffStr}</td>
+                                <td class="px-4 py-2 text-center font-bold text-gray-700">${t.P}</td>
+                            </tr>`;
+                        });
+                    });
+                    
+                    results = kommArr; 
+                }
 
                 // HÄNDELSER OCH OMFÖRFLYTTNINGAR
                 else if (cat === 'handelser') {
@@ -3528,63 +3779,6 @@
                     }
                 }
 
-                // DISTRIKT ELLER KOMMUN
-                else if (cat === 'distrikt' || cat === 'kommun') {
-                    let areaMap = {};
-                    let groupKey = cat === 'distrikt' ? 'Distrikt' : 'Kommun';
-                    let groupLabel = cat === 'distrikt' ? 'Distrikt' : 'Kommun';
-
-                    completedMatchData.forEach(d => {
-                        if (level !== 'Alla' && String(d.Nivå).trim() !== level) return;
-                        let area = d[groupKey] || `Okänt ${groupLabel.toLowerCase()}`;
-                        if(!areaMap[area]) {
-                            areaMap[area] = { Area: area, Sp: 0, V: 0, O: 0, F: 0, Gjorda: 0, Insl: 0, P: 0, P_3p: 0, unika_lag: new Set() };
-                        }
-                        let entry = areaMap[area];
-                        entry.Sp += d.Sp;
-                        entry.V += d.V;
-                        entry.O += d.O;
-                        entry.F += d.F;
-                        entry.Gjorda += d.Gjorda;
-                        entry.Insl += d.Insl;
-                        entry.P += d.P;
-                        entry.P_3p += (Number(d.V) * 3) + (Number(d.O) * 1);
-                        entry.unika_lag.add(d.Analys_Lagnamn);
-                    });
-                    
-                    let arr = Object.values(areaMap).map(t => {
-                        t.lag_count = t.unika_lag.size;
-                        t.p_snitt = t.Sp > 0 ? (t.P_3p / t.Sp) : 0;
-                        return t;
-                    });
-                    
-                    let isFloat = false;
-                    let valKey = '';
-                    if (metric === 'p_max') { arr.sort((a,b) => b.P - a.P); valKey = 'P'; }
-                    else if (metric === 'gj_max') { arr.sort((a,b) => b.Gjorda - a.Gjorda); valKey = 'Gjorda'; }
-                    else if (metric === 'lag_max') { arr.sort((a,b) => b.lag_count - a.lag_count); valKey = 'lag_count'; }
-                    else if (metric === 'p_snitt_max') { arr.sort((a,b) => b.p_snitt - a.p_snitt); valKey = 'p_snitt'; isFloat = true; }
-                    
-                    results = arr.slice(0, count);
-                    
-                    htmlHead = `<tr><th class="px-4 py-3">Plac</th><th class="px-4 py-3">${groupLabel}</th><th class="px-4 py-3 text-center">Unika Lag</th><th class="px-4 py-3 text-center">Sp</th><th class="px-4 py-3 text-center">V-O-F</th><th class="px-4 py-3 text-center">Gj-In</th><th class="px-4 py-3 text-center font-bold text-blue-700">Mätvärde</th></tr>`;
-                    
-                    results.forEach((t, i) => {
-                        let displayVal = formatVal(t[valKey], isFloat);
-                        htmlBody += `
-                            <tr class="hover:bg-blue-50 transition-colors">
-                                <td class="px-4 py-2 text-gray-500">${i+1}</td>
-                                <td class="px-4 py-2 font-semibold text-gray-800">${t.Area}</td>
-                                <td class="px-4 py-2 text-center">${t.lag_count}</td>
-                                <td class="px-4 py-2 text-center">${t.Sp}</td>
-                                <td class="px-4 py-2 text-center">${t.V}&ndash;${t.O}&ndash;${t.F}</td>
-                                <td class="px-4 py-2 text-center">${t.Gjorda}&ndash;${t.Insl}</td>
-                                <td class="px-4 py-2 text-center font-bold text-blue-700">${displayVal}</td>
-                            </tr>
-                        `;
-                    });
-                }
-
                 document.getElementById('toppHead').innerHTML = htmlHead;
                 document.getElementById('toppBody').innerHTML = htmlBody;
                 document.getElementById('toppCounter').innerText = `Visar ${results.length} resultat.`;
@@ -3753,6 +3947,21 @@
             renderMaraton();
             renderAdmin();
         };
+        // Funktion för att fälla ut och ihop distrikts-tabellerna
+        function toggleDistrict(dId) {
+            let icon = document.getElementById('icon_' + dId);
+            let children = document.querySelectorAll('.' + dId + '_child');
+            
+            let isExpanded = icon.innerText === '[-]';
+            
+            if (isExpanded) {
+                icon.innerText = '[+]';
+                children.forEach(c => c.classList.add('hidden'));
+            } else {
+                icon.innerText = '[-]';
+                children.forEach(c => c.classList.remove('hidden'));
+            }
+        }
     </script>
 </body>
 </html>
