@@ -31624,8 +31624,8 @@
       "mal": [
         {
           "skytt": "Arnell, Göte",
-          "minut": "",
-          "innebord": "",
+          "minut": "26",
+          "innebord": "1-0",
           "info": "straff",
           "avgorande": "",
           "lag": "IFK Norrköping",
@@ -31633,35 +31633,17 @@
         },
         {
           "skytt": "Sandin, Herbert",
-          "minut": "",
-          "innebord": "",
+          "minut": "46",
+          "innebord": "2-0",
           "info": "",
-          "avgorande": "",
+          "avgorande": "GWG",
           "lag": "IFK Norrköping",
           "kalla_flik": "Slutomgångar"
         },
         {
           "skytt": "Niva, Roland",
-          "minut": "",
-          "innebord": "",
-          "info": "",
-          "avgorande": "",
-          "lag": "IFK Norrköping",
-          "kalla_flik": "Slutomgångar"
-        },
-        {
-          "skytt": "Niva, Roland",
-          "minut": "",
-          "innebord": "",
-          "info": "",
-          "avgorande": "",
-          "lag": "IFK Norrköping",
-          "kalla_flik": "Slutomgångar"
-        },
-        {
-          "skytt": "Holmqvist, Lennart",
-          "minut": "",
-          "innebord": "",
+          "minut": "62",
+          "innebord": "3-0",
           "info": "",
           "avgorande": "",
           "lag": "IFK Norrköping",
@@ -31669,11 +31651,29 @@
         },
         {
           "skytt": "Lind, Olle",
-          "minut": "",
-          "innebord": "",
+          "minut": "64",
+          "innebord": "3-1",
           "info": "",
           "avgorande": "",
           "lag": "Kalmar FF",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Holmqvist, Lennart",
+          "minut": "71",
+          "innebord": "4-1",
+          "info": "",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Niva, Roland",
+          "minut": "84",
+          "innebord": "5-1",
+          "info": "",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
           "kalla_flik": "Slutomgångar"
         }
       ],
@@ -32517,7 +32517,7 @@
       "mal": [
         {
           "skytt": "Jörgensen, Jörgen",
-          "minut": "",
+          "minut": "4",
           "innebord": "1-0",
           "info": "",
           "avgorande": "",
@@ -32526,7 +32526,7 @@
         },
         {
           "skytt": "Landström, Roger",
-          "minut": "",
+          "minut": "12",
           "innebord": "1-1",
           "info": "",
           "avgorande": "",
@@ -32535,7 +32535,7 @@
         },
         {
           "skytt": "Laine, Pauli",
-          "minut": "",
+          "minut": "50",
           "innebord": "2-1",
           "info": "",
           "avgorande": "",
@@ -32544,7 +32544,7 @@
         },
         {
           "skytt": "Landström, Roger",
-          "minut": "",
+          "minut": "65",
           "innebord": "2-2",
           "info": "",
           "avgorande": "",
@@ -32695,7 +32695,7 @@
         },
         {
           "skytt": "Granström, Lars",
-          "minut": "",
+          "minut": "52",
           "innebord": "0-4",
           "info": "",
           "avgorande": "",
@@ -32704,7 +32704,7 @@
         },
         {
           "skytt": "Heineman, Lars",
-          "minut": "",
+          "minut": "61",
           "innebord": "1-4",
           "info": "",
           "avgorande": "",
@@ -32713,7 +32713,7 @@
         },
         {
           "skytt": "Olsberg, Curt",
-          "minut": "",
+          "minut": "73",
           "innebord": "1-5",
           "info": "",
           "avgorande": "",
@@ -32896,12 +32896,30 @@
           "kalla_flik": "Slutomgångar"
         },
         {
+          "skytt": "Lundh, Tommy",
+          "minut": "",
+          "innebord": "1-1",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Malmö",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
           "skytt": "Ohlsson, Owe",
           "minut": "",
           "innebord": "1-2",
           "info": "straffläggning",
           "avgorande": "",
           "lag": "AIK",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Mattisson, Lars Olle",
+          "minut": "",
+          "innebord": "2-2",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Malmö",
           "kalla_flik": "Slutomgångar"
         },
         {
@@ -32914,12 +32932,30 @@
           "kalla_flik": "Slutomgångar"
         },
         {
+          "skytt": "Sörensson, Bo",
+          "minut": "",
+          "innebord": "3-3",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Malmö",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
           "skytt": "Hedström, Lars-Tony",
           "minut": "",
           "innebord": "3-4",
           "info": "straffläggning",
           "avgorande": "",
           "lag": "AIK",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Almbjerg, Gösta",
+          "minut": "",
+          "innebord": "4-4",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Malmö",
           "kalla_flik": "Slutomgångar"
         },
         {
@@ -34505,7 +34541,7 @@
       "mal": [
         {
           "skytt": "Ström, Roger",
-          "minut": "",
+          "minut": "43",
           "innebord": "0-1",
           "info": "straff",
           "avgorande": "GWG",
@@ -40991,6 +41027,186 @@
           "minut": "117",
           "innebord": "2-2",
           "info": "",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Hansson, Marcus",
+          "minut": "",
+          "innebord": "0-1",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Isakovic, Ivan",
+          "minut": "",
+          "innebord": "1-1",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Alm, Andreas",
+          "minut": "",
+          "innebord": "1-2",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Batan, Stefan",
+          "minut": "",
+          "innebord": "2-2",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Kumordzi, Bennard Yao",
+          "minut": "",
+          "innebord": "2-3",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Durmaz, David",
+          "minut": "",
+          "innebord": "3-3",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Kabous, Abder",
+          "minut": "",
+          "innebord": "3-4",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Nordbeck, David",
+          "minut": "",
+          "innebord": "4-4",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Svensson, Patrik",
+          "minut": "",
+          "innebord": "4-5",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Samson, Charles",
+          "minut": "",
+          "innebord": "5-5",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Spong, Richard",
+          "minut": "",
+          "innebord": "5-6",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Gorks, Kaspars",
+          "minut": "",
+          "innebord": "6-6",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Roth, Mikael",
+          "minut": "",
+          "innebord": "6-7",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Atiku, Ibrahim",
+          "minut": "",
+          "innebord": "7-7",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Dahlén, Andreas",
+          "minut": "",
+          "innebord": "7-8",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Ländin, Johan",
+          "minut": "",
+          "innebord": "8-8",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Torin, Mikael",
+          "minut": "",
+          "innebord": "8-9",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Manovic, Zoran",
+          "minut": "",
+          "innebord": "9-9",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "Assyriska Föreningen",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Lindberg, Andreas",
+          "minut": "",
+          "innebord": "9-10",
+          "info": "straffläggning",
+          "avgorande": "",
+          "lag": "IFK Norrköping",
+          "kalla_flik": "Slutomgångar"
+        },
+        {
+          "skytt": "Thudin, Thomas",
+          "minut": "",
+          "innebord": "10-10",
+          "info": "straffläggning",
           "avgorande": "",
           "lag": "Assyriska Föreningen",
           "kalla_flik": "Slutomgångar"
