@@ -2,6 +2,8 @@ import os
 import sys
 import pandas as pd
 import json
+import datetime
+import re
 
 # ==========================================
 # DATA OCH KÄLLMATERIAL
@@ -167,6 +169,7 @@ try:
         # "Ericsson, Ragnar": "Elderud, Ragnar", # (Exempel)
         "Östling, Joakim": "Sars, Joakim",
         "Johansson, Andreas": "Dufva-Johansson, Andreas",
+        "Daniel Johansson (1981)": "Daniel Hallingström",
         # --- Målvakter (Om de läggs till i Superettan framöver) ---
         "Gammalt Målvaktsnamn": "Nytt Målvaktsnamn"
     }
@@ -232,11 +235,18 @@ def prepare_person_data(filepath, sheet_name):
         print(f"INFO: Fliken '{sheet_name}' hittades inte i {filepath}, hoppar över.")
         return {}
     
+    df_sheet.columns = df_sheet.columns.str.strip()
     df_sheet = df_sheet.where(pd.notnull(df_sheet), None)
     person_dict = {}
+
+    def clean_opt_text(val):
+        if pd.isnull(val):
+            return None
+        txt = fix_text(str(val)).strip()
+        return None if txt == "" or txt.lower() in ("nan", "none") else txt
     
     for _, row in df_sheet.iterrows():
-        namn = fix_text(row.get('Namn', ''))
+        namn = clean_opt_text(row.get('Namn'))
         if namn:
             fodd = row.get('Född')
             fodd_str = fodd.strftime('%Y-%m-%d') if pd.notnull(fodd) and hasattr(fodd, 'strftime') else (str(fodd).strip() if pd.notnull(fodd) else None)
@@ -247,14 +257,17 @@ def prepare_person_data(filepath, sheet_name):
             fodelse_ar = row.get('År')
             fodelse_ar_str = str(int(float(fodelse_ar))) if pd.notnull(fodelse_ar) and str(fodelse_ar).replace('.0', '').isdigit() else None
             
-            nytt_namn = row.get('Nytt namn')
-            nytt_namn_str = fix_text(nytt_namn) if pd.notnull(nytt_namn) and str(nytt_namn).strip() != "" else None
+            # Läs in Nytt namn (stödjer både 'Nytt namn' och 'Nytt_namn') samt Smeknamn
+            nytt_namn_raw = row.get('Nytt namn') if pd.notnull(row.get('Nytt namn')) else row.get('Nytt_namn')
+            nytt_namn_str = clean_opt_text(nytt_namn_raw)
+            smeknamn_str = clean_opt_text(row.get('Smeknamn'))
             
             person_dict[namn] = {
                 "Född": fodd_str,
                 "År": fodelse_ar_str,
                 "Avliden": avliden_str,
-                "NyttNamn": nytt_namn_str
+                "NyttNamn": nytt_namn_str,
+                "Smeknamn": smeknamn_str
             }
     return person_dict
 
@@ -358,6 +371,84 @@ def prepare_scorers(filepath):
         
     return scorers
 
+# =========================================================
+# 🧬 SOCIO-KULTURELL DEMOGRAFIMOTOR (Namn & Födelsemånader)
+# =========================================================
+def build_demografi_data(enriched_match_list, scorer_info):
+    demografi = {
+        "alla_mal": [],      
+        "namn_summering": {}, 
+        "manad_summering": {} 
+    }
+    
+    if enriched_match_list:
+        for match in enriched_match_list:
+            match_ar = 0
+            datum = str(match.get('Datum', ''))
+            if len(datum) >= 4:
+                try: match_ar = int(datum[:4])
+                except: pass
+            
+            mal_lista = match.get("Målskyttar", [])
+            for g in mal_lista:
+                raw_namn = str(g.get("skytt", "")).strip()
+                is_own = 'sjm' in str(g.get('not', '')).lower() or 'sjm' in str(g.get('innebord', '')).lower()
+                
+                if not raw_namn or raw_namn == 'nan' or is_own:
+                    continue
+                    
+                import re
+                clean_namn = re.sub(r'\s*\(\d{4}\)', '', raw_namn).strip()
+                
+                parts = clean_namn.split(" ")
+                if len(parts) > 0:
+                    fornamn = parts[0].strip()
+                    if len(parts) > 2:
+                        vanliga_dubbel = ["Erik", "Olof", "Åke", "Göran", "Ingemar", "Olov", "Ivar", "Bertil"]
+                        if parts[1] in vanliga_dubbel:
+                            fornamn = f"{parts[0]}-{parts[1]}"
+                else:
+                    fornamn = "Okänd"
+                
+                f_ar = 0
+                f_manad = 0
+                if raw_namn in scorer_info:
+                    f_datum = scorer_info[raw_namn].get("Född", "")
+                    if len(f_datum) >= 7: 
+                        try:
+                            f_ar = int(f_datum[:4])
+                            f_manad = int(f_datum[5:7])
+                        except: pass
+                    else:
+                        f_ar_str = scorer_info[raw_namn].get("År", "")
+                        try: f_ar = int(f_ar_str)
+                        except: pass
+
+                # NYTT: Plocka ut lag/klubb från mål-objektet!
+                klubb = str(g.get("lag", "")).strip()
+                match_id = str(match.get("Match_ID", match.get("Matchnr", "")))
+                # NYTT (från förra uppdateringen): Vi tar med "namn" för unika spelare!
+                mal_post = { "fornamn": fornamn, "namn": raw_namn, "f_ar": f_ar, "f_manad": f_manad, "match_ar": match_ar,
+                    "lag": klubb, "match_id": match_id, "datum": datum }
+                demografi["alla_mal"].append(mal_post)
+
+                if fornamn not in demografi["namn_summering"]:
+                    demografi["namn_summering"][fornamn] = {"tot_mal": 0, "match_ar": set(), "f_ar": set()}
+                demografi["namn_summering"][fornamn]["tot_mal"] += 1
+                if match_ar > 0: demografi["namn_summering"][fornamn]["match_ar"].add(match_ar)
+                if f_ar > 0: demografi["namn_summering"][fornamn]["f_ar"].add(f_ar)
+
+                if f_manad > 0:
+                    if f_manad not in demografi["manad_summering"]:
+                        demografi["manad_summering"][f_manad] = {"tot_mal": 0}
+                    demografi["manad_summering"][f_manad]["tot_mal"] += 1
+
+    for fn in demografi["namn_summering"]:
+        demografi["namn_summering"][fn]["match_ar"] = list(demografi["namn_summering"][fn]["match_ar"])
+        demografi["namn_summering"][fn]["f_ar"] = list(demografi["namn_summering"][fn]["f_ar"])
+        
+    return demografi
+
     # =========================================================
 # --- NY KOD: FUNKTION FÖR PREMIÄRMÅLSKYTTAR ---
 # =========================================================
@@ -443,6 +534,408 @@ def prepare_first_scorers(filepath, df_main):
         print(f"INFO/VARNING: Fliken 'Premiarmalskyttar' eller 'Malskyttenamn' saknas/felar. Fel: {e}")
         return {}
 
+# =========================================================
+# HJÄLPFUNKTION FÖR ATT TVÄTTA EXCEL-TIDER (02:25:00 -> 2:25)
+# =========================================================
+def clean_minute(raw_min_val):
+    raw_str = str(raw_min_val).replace('nan', '').strip()
+    # Om Excel spottat ut hh:mm:ss (t.ex. 02:25:00)
+    if ':' in raw_str:
+        parts = raw_str.split(':')
+        if len(parts) == 3:
+            return f"{int(parts[0])}:{parts[1]}"
+        elif len(parts) == 2:
+            return f"{int(parts[0])}:{parts[1]}"
+    # Om Pandas lagt till decimal (t.ex. 45.0)
+    if raw_str.endswith('.0'):
+        return raw_str[:-2]
+    return raw_str
+
+# =========================================================
+# HJÄLPFUNKTION FÖR ATT TVÄTTA BORT (ÅÅÅÅ) FRÅN NAMN FÖR VISNING
+# =========================================================
+def get_display_name(raw_name):
+    import re
+    if pd.isna(raw_name): return ""
+    # Letar upp ett mellanslag följt av 4 siffror inom parentes och raderar det
+    return re.sub(r'\\s*\\(\\d{4}\\)', '', str(raw_name)).strip()
+
+# =========================================================
+# LÄS IN ALLA MÅLSKYTTAR (Uppdaterad för Superettan)
+# =========================================================
+# =========================================================
+# LÄS IN ALLA MÅLSKYTTAR (Uppdaterad med SCORER_INFO & QA)
+# =========================================================
+def prepare_all_scorers(filepath):
+    # 1. HÄMTA PERSONINFO & SKYTTEKUNGAR (För SCORER_INFO)
+    scorer_info = {}
+    try:
+        df_sheet = pd.read_excel(filepath, sheet_name="Skyttekungar")
+        df_namn = pd.read_excel(filepath, sheet_name="Malskyttenamn", dtype={'Födelsedatum': str, 'Avled': str})
+        
+        df_sheet.columns = df_sheet.columns.str.strip()
+        df_namn.columns = df_namn.columns.str.strip()
+        if 'Namn' in df_sheet.columns: df_sheet['Namn'] = df_sheet['Namn'].apply(fix_text)
+        if 'Namn' in df_namn.columns: df_namn['Namn'] = df_namn['Namn'].apply(fix_text)
+        
+        alias_dict = { "Andersson, Sven 2": "Andersson, Sven" }
+        if 'Namn' in df_sheet.columns: df_sheet['Namn'] = df_sheet['Namn'].replace(alias_dict)
+        if 'Namn' in df_namn.columns: df_namn['Namn'] = df_namn['Namn'].replace(alias_dict)
+
+        def tvatta_excel_datum(val):
+            if pd.isnull(val): return ""
+            if isinstance(val, str): return val.strip()[:10]
+            try: return val.strftime('%Y-%m-%d')
+            except: return str(val)[:10]
+
+        def clean_opt_text(val):
+            if pd.isnull(val): return None
+            txt = fix_text(str(val)).strip()
+            return None if txt == "" or txt.lower() in ("nan", "none") else txt
+
+        # Bygg basen för varje spelare
+        if not df_namn.empty and 'Namn' in df_namn.columns:
+            for _, row in df_namn.iterrows():
+                name = str(row['Namn']).strip()
+                if not name or name == "nan": continue
+                fodd = tvatta_excel_datum(row.get('Födelsedatum', ''))
+                avled = tvatta_excel_datum(row.get('Avled', ''))
+                f_ar = str(row.get('Födelseår', '')).replace('.0', '').strip()
+                if f_ar == "nan": f_ar = ""
+
+                nytt_namn_raw = row.get('Nytt namn') if pd.notnull(row.get('Nytt namn')) else row.get('Nytt_namn')
+                nytt_namn_str = clean_opt_text(nytt_namn_raw)
+                smeknamn_str = clean_opt_text(row.get('Smeknamn'))
+
+                scorer_info[name] = {
+                    "Född": fodd,
+                    "Avliden": avled,
+                    "År": f_ar,
+                    "Visningsnamn": get_display_name(name),
+                    "NyttNamn": nytt_namn_str,
+                    "Smeknamn": smeknamn_str,
+                    "Skyttekung": []
+                }
+
+        # Lägg till titlar från Skyttekungar-fliken
+        if not df_sheet.empty and 'Namn' in df_sheet.columns:
+            for _, row in df_sheet.iterrows():
+                namn = fix_text(row.get('Namn'))
+                sas_text = str(row.get('Säsong', '')).strip()
+                if namn in scorer_info:
+                    scorer_info[namn]["Skyttekung"].append(sas_text)
+                    
+    except Exception as e:
+        print(f"INFO: Fliken 'Skyttekungar' eller 'Malskyttenamn' saknas. Fel: {e}")
+
+    # 2. HÄMTA ALLA INDIVIDUELLA MÅL (För MATCH_DATA)
+    try:
+        df_goals = pd.read_excel(filepath, sheet_name='Malskyttar')
+        df_goals.columns = df_goals.columns.str.strip()
+        if 'Namn' in df_goals.columns:
+            mask_n = df_goals['Namn'].notna()
+            df_goals.loc[mask_n, 'Namn'] = (
+                df_goals.loc[mask_n, 'Namn'].astype(str).apply(fix_text).str.strip()
+                .replace(name_aliases)
+            ) # <-- ALIAS-TVÄTTEN!
+        if 'Klubb' in df_goals.columns:
+            mask_k = df_goals['Klubb'].notna()
+            df_goals.loc[mask_k, 'Klubb'] = (
+                df_goals.loc[mask_k, 'Klubb'].astype(str).apply(fix_text).str.strip()
+                .replace(team_name_mapping)
+            ) # <-- LAG-TVÄTTEN!
+
+        # QA: KVALITETSKONTROLL FÖR MÅLSKYTTAR
+        ENABLE_GOAL_QA = True 
+        if ENABLE_GOAL_QA:
+            print("\n" + "="*50)
+            print(" 🛠️  KVALITETSKONTROLL: MÅLSKYTTAR VS MATCHRESULTAT")
+            print("="*50)
+            if 'df' in globals() and not df_goals.empty:
+                matches_with_goals = df_goals['Match_ID'].unique()
+                qa_errors = 0
+                import re
+                
+                for m_id in matches_with_goals:
+                    match_row = df[df['Match_ID'] == m_id]
+                    if match_row.empty: continue
+                    match = match_row.iloc[0]
+                    
+                    # --- NYTT: Fånga upp historiska specialfall från Excel ---
+                    notering = str(match.get('NOT', '')).lower() + " " + str(match.get('Notering', '')).lower()
+                    is_special_case = any(keyword in notering for keyword in ["w.o", "avbruten", "tilldömd", "skrivbord", "kvalificerad"])
+                    
+                    if is_special_case:
+                        print(f"ℹ️ INFO: Match {m_id} klassad som specialfall ({notering.strip()}). QA-kontroll hoppas över.")
+                        continue # Systemet går vidare till nästa match utan att felanmäla!
+                    # ---------------------------------------------------------
+
+                    goals = df_goals[df_goals['Match_ID'] == m_id]
+                    
+                    exp_tot = pd.to_numeric(match.get('HM', 0), errors='coerce') + pd.to_numeric(match.get('BM', 0), errors='coerce')
+                    exp_fh = pd.to_numeric(match.get('HMF', 0), errors='coerce') + pd.to_numeric(match.get('BMF', 0), errors='coerce')
+                    exp_sh = pd.to_numeric(match.get('HMA', 0), errors='coerce') + pd.to_numeric(match.get('BMA', 0), errors='coerce')
+                    
+                    exp_tot = 0 if pd.isna(exp_tot) else int(exp_tot)
+                    exp_fh = 0 if pd.isna(exp_fh) else int(exp_fh)
+                    exp_sh = 0 if pd.isna(exp_sh) else int(exp_sh)
+
+                    act_tot = len(goals)
+                    act_fh, act_sh = 0, 0
+                    
+                    for _, g in goals.iterrows():
+                        min_str = str(g.get('Minut', '')).strip()
+                        parsed_min = 0
+                        if ':' in min_str:
+                            try: parsed_min = int(min_str.split(':')[0]) + 1
+                            except ValueError: pass
+                        else:
+                            m_match = re.search(r'\d+', min_str)
+                            if m_match: parsed_min = int(m_match.group())
+                        
+                        if 0 < parsed_min <= 45: act_fh += 1
+                        elif parsed_min > 45: act_sh += 1
+
+                    issues = []
+                    if act_tot != exp_tot: issues.append(f"Totalt Mål (F: {exp_tot}, H: {act_tot})")
+                    if (exp_fh + exp_sh) > 0: 
+                        if act_fh != exp_fh: issues.append(f"Halvlek 1 (F: {exp_fh}, H: {act_fh})")
+                        if act_sh != exp_sh: issues.append(f"Halvlek 2 (F: {exp_sh}, H: {act_sh})")
+                            
+                    if issues:
+                        print(f"⚠️ FEL I MATCH {m_id}: " + " | ".join(issues))
+                        qa_errors += 1
+                        
+                if qa_errors == 0: print("✅ Alla inlagda målskyttar matchar resultaten perfekt!")
+                else: print(f"\n❌ Hittade avvikelser i {qa_errors} matcher. Vänligen korrigera i Excel.")
+            else:
+                print("⚠️ QA: Kan inte köra kontrollen. Varken 'df_goals' eller 'df' hittades.")
+            print("="*50 + "\n")
+
+        # BYGG DICTIONARY FÖR FRONTEND (Din befintliga kod för minuter/sortering!)
+        goals_dict = {}
+        for _, row in df_goals.iterrows():
+            match_id = str(row.get('Match_ID', '')).replace('.0', '').strip()
+            if not match_id or match_id == 'nan': continue
+            if match_id not in goals_dict: goals_dict[match_id] = []
+
+            # (OBS: Om du har clean_minute som en extern funktion måste den finnas i ditt skript)
+            try: raw_min = clean_minute(row.get('Minut', ''))
+            except NameError: raw_min = str(row.get('Minut', '')).strip()
+            
+            try:
+                import re
+                num_part = raw_min.split('+')[0].split(':')[0]
+                sort_min = int(re.sub(r'\D', '', num_part))
+            except:
+                sort_min = 999
+
+            goals_dict[match_id].append({
+                "skytt": str(row.get('Namn', '')),
+                "minut": raw_min,
+                "innebord": str(row.get('Innebörd', '')).replace('nan', '').strip(),
+                "not": str(row.get('Not', '')).replace('nan', '').strip(),
+                "lag": str(row.get('Klubb', '')).replace('nan', '').strip(),
+                "sort_min": sort_min
+            })
+
+        for m_id in goals_dict:
+            goals_dict[m_id] = sorted(goals_dict[m_id], key=lambda x: x['sort_min'])
+            
+        return goals_dict, scorer_info
+    
+    except Exception as e:
+        print(f"INFO: Fliken 'Malskyttar' saknas eller kunde inte läsas. Fel: {e}")
+        return {}, scorer_info
+
+        # ==========================================
+        # BYGG DICTIONARY FÖR FRONTEND
+        # ==========================================
+        goals_dict = {}
+        for _, row in df_goals.iterrows():
+            match_id = str(row.get('Match_ID', '')).replace('.0', '').strip()
+            if not match_id or match_id == 'nan': continue
+            if match_id not in goals_dict: goals_dict[match_id] = []
+
+            raw_min = clean_minute(row.get('Minut', ''))
+            try:
+                num_part = raw_min.split('+')[0].split(':')[0]
+                sort_min = int(re.sub(r'\D', '', num_part))
+            except:
+                sort_min = 999
+
+            goals_dict[match_id].append({
+                "skytt": str(row.get('Namn', '')),
+                "minut": raw_min,
+                "innebord": str(row.get('Innebörd', '')).replace('nan', '').strip(),
+                "not": str(row.get('Not', '')).replace('nan', '').strip(),
+                "lag": str(row.get('Klubb', '')).replace('nan', '').strip(),
+                "sort_min": sort_min
+            })
+
+        for m_id in goals_dict:
+            goals_dict[m_id] = sorted(goals_dict[m_id], key=lambda x: x['sort_min'])
+        return goals_dict
+    
+    except Exception as e:
+        print(f"INFO: Fliken 'Malskyttar' saknas eller kunde inte läsas. Fel: {e}")
+        return {}
+
+    # =========================================================
+# LÄS IN UTVISNINGAR (RÖDA KORT)
+# =========================================================
+def prepare_utvisningar(filepath):
+    utv_dict = {}
+    try:
+        df_u = pd.read_excel(filepath, sheet_name="Utvisningar")
+        df_u.columns = df_u.columns.str.strip()
+        
+        # Datatvätt & Alias-hantering vid källan (Regel B2)
+        if 'Namn' in df_u.columns:
+            mask_n = df_u['Namn'].notna()
+            df_u.loc[mask_n, 'Namn'] = (
+                df_u.loc[mask_n, 'Namn'].astype(str).apply(fix_text).str.strip()
+                .replace(name_aliases)
+            )
+            alias_dict = { "Andersson, Sven 2": "Andersson, Sven" }
+            df_u.loc[mask_n, 'Namn'] = df_u.loc[mask_n, 'Namn'].replace(alias_dict)
+
+        if 'Klubb' in df_u.columns:
+            mask_k = df_u['Klubb'].notna()
+            df_u.loc[mask_k, 'Klubb'] = (
+                df_u.loc[mask_k, 'Klubb'].astype(str).apply(fix_text).str.strip()
+                .replace(team_name_mapping)
+            )
+        
+        # Alias-hantering (samma som för målskyttar)
+        alias_dict = { "Andersson, Sven 2": "Andersson, Sven" }
+        if 'Namn' in df_u.columns: df_u['Namn'] = df_u['Namn'].replace(alias_dict)
+
+        for _, row in df_u.iterrows():
+            m_id = str(row.get('Match_ID', '')).replace('.0', '').strip()
+            if not m_id or m_id == 'nan': continue
+            
+            if m_id not in utv_dict: utv_dict[m_id] = []
+
+            raw_min = str(row.get('Minut', '')).strip()
+            try:
+                import re
+                num_part = raw_min.split('+')[0].split(':')[0]
+                sort_min = int(re.sub(r'\D', '', num_part))
+            except:
+                sort_min = 999
+
+            # Lägg in tvättat namn för visning även på utvisade spelare
+            raw_namn = str(row.get('Namn', ''))
+            utv_dict[m_id].append({
+                "Namn": raw_namn,
+                "Namn_visning": get_display_name(raw_namn),
+                "Minut": raw_min,
+                "Klubb": str(row.get('Klubb', '')).replace('nan', '').strip(),
+                "sort_min": sort_min
+            })
+
+        # Sortera kronologiskt per match
+        for m_id in utv_dict:
+            utv_dict[m_id] = sorted(utv_dict[m_id], key=lambda x: x['sort_min'])
+            
+        print(f"✅ Läste in utvisningar för {len(utv_dict)} unika matcher.")
+        
+    except Exception as e:
+        print(f"INFO: Fliken 'Utvisningar' saknas eller är tom. Fel: {e}")
+        
+    return utv_dict
+
+# =========================================================
+# BERIKA MATCHDATAN INNAN JSON-EXPORT
+# =========================================================
+def enrich_match_data_with_events(df_main, first_scorers_dict, all_scorers_dict, utvisningar_data={}):
+    enriched_matches = []
+    premiere_lookup = {}
+    
+    # 1. FIX: Baka in lagnamnet när vi plattar ut hierarkin!
+    for season, teams in first_scorers_dict.items():
+        for team, goals in teams.items():
+            for g in goals:
+                # Spara ner vilket lag (team) skytten faktiskt tillhör!
+                g['skyttens_lag'] = team
+                
+                match_key = (str(g.get('datum')).strip(), str(g.get('hemmalag')).strip())
+                if match_key not in premiere_lookup: premiere_lookup[match_key] = []
+                premiere_lookup[match_key].append(g)
+
+    for _, row in df_main.iterrows():
+        match_data = row.to_dict()
+        for k, v in match_data.items():
+            if pd.isna(v): match_data[k] = ""
+            elif isinstance(v, (pd.Timestamp, datetime.date, datetime.datetime)):
+                match_data[k] = v.isoformat()[:10] if hasattr(v, 'isoformat') else str(v)
+
+        m_id_raw = row.get('Match_ID', row.get('Matchnr', ''))
+        match_id = str(m_id_raw).replace('.0', '').strip()
+        m_date = str(row.get('Datum', ''))[:10] if pd.notnull(row.get('Datum')) else ""
+        h_team = str(row.get('Hemmalag', '')).strip()
+        goals_list = []
+
+        # A. FÖRSTA PRIORITET: Den kompletta fliken
+        if match_id in all_scorers_dict and len(all_scorers_dict[match_id]) > 0:
+            for g in all_scorers_dict[match_id]:
+                is_gwg = "GWG" in str(g.get('not', '')).upper()
+                
+                # NYTT: Tvätta bort "(ÅÅÅÅ)" från namnet för visning
+                raw_skytt = str(g.get("skytt", ""))
+                clean_skytt = re.sub(r'\s*\(\d{4}\)', '', raw_skytt).strip()
+
+                goals_list.append({
+                    "skytt": raw_skytt,            # Originalet behålls i databasen!
+                    "skytt_visning": clean_skytt,  # Det städade namnet för modalen
+                    "minut": g.get("minut", ""),
+                    "innebord": g.get("innebord", ""), 
+                    "not": g.get("not", ""),
+                    "is_gwg": is_gwg, 
+                    "lag": g.get("lag", "")
+                })
+                
+        # B. FALLBACK: Historiska Premiärmålskyttar
+        else:
+            match_key = (m_date, h_team)
+            if match_key in premiere_lookup:
+                raw_goals = premiere_lookup[match_key]
+                def get_sort_min(goal):
+                    try: return int(re.sub(r'\D', '', str(goal.get('minut', '999')).split('+')[0].split(':')[0]))
+                    except: return 999
+                sorted_goals = sorted(raw_goals, key=get_sort_min)
+                
+                for g in sorted_goals:
+                    is_gwg = "GWG" in str(g.get('not', '')).upper() or "avgörande" in str(g.get('not', '')).lower()
+                    
+                    skytt_lag = str(g.get('skyttens_lag', '')).strip()
+                    min_cleaned = clean_minute(g.get('minut', ''))
+
+                    # NYTT: Tvätta bort "(ÅÅÅÅ)" från namnet för visning
+                    raw_skytt = str(g.get("skytt", ""))
+                    clean_skytt = re.sub(r'\s*\(\d{4}\)', '', raw_skytt).strip()
+
+                    goals_list.append({
+                        "skytt": raw_skytt,            # Originalet
+                        "skytt_visning": clean_skytt,  # Det städade namnet
+                        "minut": min_cleaned,
+                        "innebord": "-", 
+                        "not": g.get("not", ""), 
+                        "is_gwg": is_gwg,
+                        "lag": skytt_lag,
+                        "alder": g.get("alder", "")
+                    })
+
+        match_data["Målskyttar"] = goals_list
+        # --- LÄGG TILL UTVISNINGAR HÄR ---
+        match_data["Utvisningar"] = utvisningar_data.get(match_id, [])
+        # ---------------------------------
+        match_data["Säsong"] = str(row.get('Säsong', row.get('Säs', ''))).replace('.0', '').strip()
+        enriched_matches.append(match_data)
+        
+    return enriched_matches
+    
 # Använd din befintliga 'excel_file' för att hämta datan
 gk_info = prepare_person_data(excel_file, "Målvakter")
 ref_info = prepare_person_data(excel_file, "Domare")
@@ -450,6 +943,12 @@ top_scorers = prepare_scorers(excel_file)
 
 # NYTT: Kör vår nya funktion och skickar in `df` (Huvuddatabasen) som referens!
 first_scorers = prepare_first_scorers(excel_file, df)
+all_scorers, scorer_info_data = prepare_all_scorers(excel_file)
+all_utvisningar = prepare_utvisningar(excel_file)
+enriched_match_list = enrich_match_data_with_events(df, first_scorers, all_scorers, all_utvisningar)
+
+# ... Nu skapar vi json av berikade listan
+json_match_data = json.dumps(enriched_match_list, ensure_ascii=False)
 
 # Konvertera allt till JSON-strängar så att de kan skickas in i HTML-mallen
 import json
@@ -457,6 +956,9 @@ json_gk_info = json.dumps(gk_info, ensure_ascii=False)
 json_ref_info = json.dumps(ref_info, ensure_ascii=False)
 json_top_scorers = json.dumps(top_scorers, ensure_ascii=False)
 json_first_scorers = json.dumps(first_scorers, ensure_ascii=False)
+
+# ==========================================
+json_scorer_info = json.dumps(scorer_info_data, ensure_ascii=False)
 
 # ==========================================
 # BYGG EPOKER OCH DECENNIER
@@ -560,14 +1062,967 @@ try:
 except Exception as e: 
     print(f"Info: {e}")
 
+# ==========================================
+# AVANCERADE KRONOLOGI-BERÄKNINGAR (Hattricks, Sviter, Ålder, Tid, Minuter)
+# ==========================================
+print("Beräknar utökade kronologiska rekord (Alla, Hemma, Borta)...")
+import re
+
+try:
+    df_kron_malskyttar = pd.read_excel(excel_file, sheet_name='Malskyttar')
+    df_kron_namn = pd.read_excel(excel_file, sheet_name='Malskyttenamn')
+    
+    try:
+        df_kron_utv = pd.read_excel(excel_file, sheet_name='Utvisningar')
+    except Exception:
+        df_kron_utv = pd.DataFrame()
+
+    # Tvätt och alias
+    df_kron_malskyttar['Not'] = df_kron_malskyttar['Not'].fillna("").astype(str).str.lower()
+    df_kron_malskyttar['Namn'] = df_kron_malskyttar['Namn'].apply(fix_text).astype(str).str.strip().replace(name_aliases)
+    df_kron_namn['Namn'] = df_kron_namn['Namn'].apply(fix_text).astype(str).str.strip().replace(name_aliases)
+    
+    # --- NY DYNAMISK MERGE: Anpassar sig automatiskt till Allsvenskan vs Superettan ---
+    base_cols = ['Match_ID', 'Matchdatum', 'Säs', 'Hemmalag', 'Bortalag', 'HM', 'BM']
+    has_gk = 'Hemmamålvakt' in df.columns and 'Bortamålvakt' in df.columns
+    if has_gk: 
+        base_cols.extend(['Hemmamålvakt', 'Bortamålvakt'])
+
+    # Slå ihop med Huvuddatabasen för målskyttar (Nu med korrekta klubbar!)
+    df_kron_goals = df_kron_malskyttar.merge(df[base_cols], on='Match_ID', how='left')
+    df_kron_goals['Matchdatum_dt'] = pd.to_datetime(df_kron_goals['Matchdatum'], errors='coerce')
+
+    # FIX: Slå ihop och förbered Utvisningsdatan INNAN loopen startar
+    if not df_kron_utv.empty:
+        df_kron_utv['Namn'] = df_kron_utv['Namn'].apply(fix_text).astype(str).str.strip().replace(name_aliases)
+        df_kron_utv = df_kron_utv.merge(df[base_cols], on='Match_ID', how='left')
+        df_kron_utv = df_kron_utv.merge(df_kron_namn[['Namn', 'Födelsedatum']], on='Namn', how='left')
+        df_kron_utv['Matchdatum_dt'] = pd.to_datetime(df_kron_utv['Matchdatum'], errors='coerce')
+        df_kron_utv['Födelsedatum_dt'] = pd.to_datetime(df_kron_utv['Födelsedatum'], errors='coerce')
+        df_kron_utv['Age_Days'] = (df_kron_utv['Matchdatum_dt'] - df_kron_utv['Födelsedatum_dt']).dt.days
+
+    # Exkludera självmål (Görs explicit här för att säkerställa att inga "Självmål" läcker igenom)
+    df_kron_goals_clean = df_kron_goals[
+        (~df_kron_goals['Not'].str.contains("sjm|självmål", na=False)) & 
+        (~df_kron_goals['Namn'].str.lower().str.contains("självmål", na=False)) &
+        (df_kron_goals['Namn'] != "Okänd spelare")
+    ].copy()
+
+    # ==========================================
+    # REGEL B2: UPPSLAGSBÖCKER FÖR SJÄLVMÅL & UTVISNINGAR
+    # Detta måste köras PÅ ORIGINALDATAN innan självmål filtreras bort i "clean"
+    # ==========================================
+    
+    # 1. Självmål - Skapa uppslagsverk för Drabbad och Gynnad klubb
+    is_own = (
+        df_kron_malskyttar['Namn'].str.lower().str.contains('självm|sjm|sj', na=False) |
+        df_kron_malskyttar['Not'].str.lower().str.contains('självm|sjm|sj', na=False)
+    )
+    df_own_temp = df_kron_malskyttar[is_own].copy()
+    
+    if not df_own_temp.empty:
+        if 'Hemmalag' not in df_own_temp.columns:
+            df_own_temp = df_own_temp.merge(df[['Match_ID', 'Hemmalag', 'Bortalag']], on='Match_ID', how='left')
+        
+        def exact_name_extraction(row):
+            n = str(row['Namn']).strip()
+            not_str = str(row['Not']).strip()
+            
+            # Om ordet "självmål" står i Namn-kolumnen, hämta spelarens namn från Not-kolumnen
+            if 'självm' in n.lower() or 'sjm' in n.lower() or 'sj ' in n.lower() or n.lower() == 'sj':
+                clean = re.sub(r'(?i)(självmål|sjm|sj|gwg|straff)', '', not_str)
+                clean = clean.replace(',', '').replace('(', '').replace(')', '').strip()
+                try: return fix_text(clean)
+                except: return clean
+            # Annars (om spelarens namn står i Namn, och självmål står i Not)
+            return n
+
+        df_own_temp['Exakt_Namn'] = df_own_temp.apply(exact_name_extraction, axis=1)
+        
+        df_own_temp['Gynnad'] = df_own_temp['Klubb'] 
+        df_own_temp['Drabbad'] = df_own_temp.apply(lambda r: r['Bortalag'] if str(r['Klubb']) == str(r['Hemmalag']) else r['Hemmalag'], axis=1)
+
+        dict_own = df_own_temp.groupby('Exakt_Namn').agg(
+            Drabbad=('Drabbad', lambda x: ', '.join(sorted(set(x.dropna().astype(str).str.strip())))),
+            Gynnad=('Gynnad', lambda x: ', '.join(sorted(set(x.dropna().astype(str).str.strip()))))
+        ).to_dict('index')
+    else:
+        dict_own = {}
+
+    if not df_kron_utv.empty:
+        dict_utv = df_kron_utv.groupby('Namn').agg(
+            Klubb=('Klubb', lambda x: ', '.join(sorted(set(x.dropna().astype(str).str.strip()))))
+        ).to_dict('index')
+    else:
+        dict_utv = {}
+    # ==========================================
+
+    # Hjälpfunktion för att få fram spelarens aktiva år (Görs EN gång på hela datasetet)
+    df_kron_goals_clean['Matchdatum_dt'] = pd.to_datetime(df_kron_goals_clean['Matchdatum'], errors='coerce')
+    df_kron_goals_clean['Year'] = df_kron_goals_clean['Matchdatum_dt'].dt.year
+    player_years = df_kron_goals_clean.groupby('Namn')['Year'].agg(['min', 'max'])
+    
+    # Skapar ordboken med "StartÅr-SlutÅr" (T.ex "2013-2023" eller "2015" om bara ett år)
+    active_years_dict = {name: f"{int(row['min'])}-{int(row['max'])}" if row['min'] != row['max'] else f"{int(row['min'])}" for name, row in player_years.dropna().iterrows()}
+
+    def calc_age_string(days):
+        if pd.isna(days): return ""
+        years = int(days // 365.2425)
+        rem_days = int(days % 365.2425)
+        return f"{years} år, {rem_days} dagar"
+
+    def parse_minute_calc(m_str):
+        # NYTT: Returnerar tiden i SEKUNDER för absolut stensäker sortering!
+        try:
+            raw = str(m_str).split('+')[0].strip()
+            if ':' in raw:
+                parts = raw.split(':')
+                m_val = int(parts[0]) if parts[0].isdigit() else 0
+                s_val = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                return (m_val * 60) + s_val
+            else:
+                val = int(re.search(r'\d+', raw).group())
+                return val * 60 # Omvandlar vanliga minuter (t.ex. "15") till 900 sekunder
+        except: 
+            return 45 * 60 # Fallback till 45 min
+
+    def format_display_min(m):
+        m_str = str(m).strip()
+        if m_str.count(':') >= 1:
+            parts = m_str.split(':')
+            m_val = int(parts[0]) if parts[0].isdigit() else 0
+            s_val = parts[1] if len(parts) > 1 else "00"
+            return f"{m_val}:{s_val}"
+        return m_str
+
+    df_kron_goals_clean['Sort_Min'] = df_kron_goals_clean['Minut'].apply(parse_minute_calc)
+
+    # ==========================================
+    # START PÅ HEMMA/BORTA-LOOP
+    # ==========================================
+    kronologi_export = {"all": {}, "home": {}, "away": {}}
+
+# Tvätta klubbnamn i kronologi-tabellerna med team_name_mapping (så de matchar Hemmalag/Bortalag)
+    for _df_tmp in [df_kron_goals, df_kron_goals_clean, df_kron_utv]:
+        if not _df_tmp.empty and 'Klubb' in _df_tmp.columns:
+            _df_tmp['Klubb'] = _df_tmp['Klubb'].apply(fix_text).astype(str).str.strip().replace(team_name_mapping)
+
+    # ==========================================
+    # DATAKVALITETSKONTROLL (Klubb & Minut > 90)
+    # ==========================================
+
+    # 1. Hitta mål där Klubb varken matchar Hemmalag eller Bortalag
+    mismatch_ha = df_kron_goals[
+        (df_kron_goals['Klubb'] != df_kron_goals['Hemmalag']) &
+        (df_kron_goals['Klubb'] != df_kron_goals['Bortalag'])
+    ]
+    if not mismatch_ha.empty:
+        print(f"🔎 VARNING: HITTADE {len(mismatch_ha)} MÅL DÄR KLUBB INTE MATCHAR HEMMA/BORTA:")
+        print(mismatch_ha[['Match_ID', 'Matchdatum', 'Hemmalag', 'Bortalag', 'Klubb', 'Namn', 'Minut']].to_string())
+
+    # 2. Hitta mål med minut över 90 (91 och uppåt)
+    def _extract_raw_min(val):
+        if pd.isna(val): return -1
+        s = str(val).replace("'", "").strip()
+        if ':' in s:
+            try: return int(s.split(':')[0]) + 1
+            except: return -1
+        try: return int(float(s.split('+')[0]))
+        except: return -1
+
+    raw_mins_check = df_kron_goals['Minut'].apply(_extract_raw_min)
+    over_90 = df_kron_goals[raw_mins_check > 90]
+    if not over_90.empty:
+        print(f"⚠️ VARNING: HITTADE {len(over_90)} MÅL MED MINUT ÖVER 90:")
+        print(over_90[['Match_ID', 'Matchdatum', 'Hemmalag', 'Bortalag', 'Klubb', 'Namn', 'Minut']].to_string())
+
+    for ctx in ["all", "home", "away"]:
+        
+        ctx_export = {
+            "hattricks": [], "most_goals_match": [], "fastest_goals": [], "streaks": [], "longest_period": [],
+            "youngest_scorers": [], "oldest_scorers": [], "oldest_first_goal": [],
+            "youngest_red_cards": [], "oldest_red_cards": [],
+            "team_no_concede": [], "team_no_score": [], "gk_no_concede": [],
+            # --- NYA FÖR DESSA FEM ---
+            "fastest_hattricks": [], "consecutive_seasons": [], "unique_opponents": [], "two_clubs_one_season": []
+            , "total_seasons": [], "goal_minutes": [] # <-- Lade till Maratonmannen och Målklockan här!
+        }
+
+        if ctx == "home":
+            df_g_ctx = df_kron_goals_clean[df_kron_goals_clean['Klubb'] == df_kron_goals_clean['Hemmalag']].copy()
+            df_gc_ctx = df_kron_goals[df_kron_goals['Klubb'] == df_kron_goals['Hemmalag']].copy()
+            if not df_kron_utv.empty: df_u_ctx = df_kron_utv[df_kron_utv['Klubb'] == df_kron_utv['Hemmalag']].copy()
+        elif ctx == "away":
+            df_g_ctx = df_kron_goals_clean[df_kron_goals_clean['Klubb'] == df_kron_goals_clean['Bortalag']].copy()
+            df_gc_ctx = df_kron_goals[df_kron_goals['Klubb'] == df_kron_goals['Bortalag']].copy()
+            if not df_kron_utv.empty: df_u_ctx = df_kron_utv[df_kron_utv['Klubb'] == df_kron_utv['Bortalag']].copy()
+        else:
+            df_g_ctx = df_kron_goals_clean.copy()
+            df_gc_ctx = df_kron_goals.copy()
+            if not df_kron_utv.empty: df_u_ctx = df_kron_utv.copy()
+
+        # --- A. SNABBASTE MÅLEN ---
+        fastest_df = df_g_ctx[df_g_ctx['Sort_Min'] < 999].sort_values('Sort_Min').head(50)
+        for _, row in fastest_df.iterrows():
+            res = f"{int(row['HM'])}-{int(row['BM'])}" if pd.notnull(row['HM']) and pd.notnull(row['BM']) else ""
+            match_fakta = f"{row['Hemmalag']} - {row['Bortalag']} {res}".strip()
+            ctx_export["fastest_goals"].append({
+                "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "klubb": row['Klubb'], "datum": str(row['Matchdatum'])[:10], 
+                "minut": int(row['Sort_Min']), "display_minut": format_display_min(row['Minut']),
+                "not": row['Not'], "matchfakta": match_fakta
+            })
+
+        # --- B. HATTRICKS & FLEST MÅL I EN MATCH ---
+        match_goals_df = df_g_ctx.groupby(['Match_ID', 'Namn', 'Klubb', 'Matchdatum']).size().reset_index(name='Mal')
+        match_goals_df = match_goals_df[match_goals_df['Mal'] >= 3]
+        
+        # Plocka ut årtal för Hattricks
+        match_goals_df['Year'] = pd.to_datetime(match_goals_df['Matchdatum'], errors='coerce').dt.year
+        
+        most_goals_df = match_goals_df.sort_values('Mal', ascending=False).head(50)
+        for _, row in most_goals_df.iterrows():
+            ctx_export["most_goals_match"].append({
+                "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "klubb": row['Klubb'], "datum": str(row['Matchdatum'])[:10], "antal_mal": int(row['Mal'])
+            })
+
+        hattrick_counts = match_goals_df.groupby('Namn').size().reset_index(name='Antal_Hattricks')
+        hattrick_counts = hattrick_counts.sort_values('Antal_Hattricks', ascending=False).head(50)
+        for _, row in hattrick_counts.iterrows():
+            player_hattricks = match_goals_df[match_goals_df['Namn'] == row['Namn']]
+            clubs = ", ".join(player_hattricks['Klubb'].unique())
+            
+            # Räkna ut åren DÅ Hattricks gjordes
+            h_years = player_hattricks['Year'].dropna().unique()
+            if len(h_years) > 0:
+                min_yr, max_yr = int(min(h_years)), int(max(h_years))
+                h_aktiv = f"{min_yr}-{max_yr}" if min_yr != max_yr else f"{min_yr}"
+            else:
+                h_aktiv = ""
+
+            ctx_export["hattricks"].append({
+                "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "klubb": clubs, "antal": int(row['Antal_Hattricks']), "aktiv": h_aktiv
+            })
+
+        # --- NY 1: SNABBA HATTRICKS ---
+        # Hittar matcher där spelaren gjort minst 3 mål och mäter tiden mellan mål 1 och mål 3 (Nu med glidande fönster för 4+ mål!)
+        df_hattricks_calc = df_g_ctx[df_g_ctx['Sort_Min'] < 99999].copy()
+        if not df_hattricks_calc.empty:
+            h_sort = df_hattricks_calc.sort_values(['Match_ID', 'Namn', 'Klubb', 'Sort_Min'])
+            h_grouped = h_sort.groupby(['Match_ID', 'Namn', 'Klubb'])
+            
+            for (m_id, name, club), group in h_grouped:
+                if len(group) >= 3:
+                    mins = group['Sort_Min'].tolist()
+                    best_diff = 999999
+                    best_start_idx = 0
+                    
+                    # Glidande fönster: Om spelaren gjort 5 mål, kolla (0->2), (1->3), (2->4)
+                    for i in range(len(mins) - 2):
+                        diff = mins[i+2] - mins[i]
+                        if diff >= 0 and diff < best_diff:
+                            best_diff = diff
+                            best_start_idx = i
+                    
+                    if best_diff < 999999:
+                        # Plocka ut just de 3 målen som var snabbast
+                        first_min_str = format_display_min(group.iloc[best_start_idx]['Minut'])
+                        third_min_str = format_display_min(group.iloc[best_start_idx+2]['Minut'])
+                        
+                        mf = f"{group.iloc[0]['Hemmalag']} - {group.iloc[0]['Bortalag']}".strip()
+                        date_str = str(group.iloc[0]['Matchdatum'])[:10]
+                        
+                        display_minutes = int(best_diff // 60)
+                        
+                        ctx_export["fastest_hattricks"].append({
+                            "namn": name, 
+                            "namn_visning": get_display_name(name), 
+                            "klubb": club, 
+                            "matchfakta": mf, 
+                            "datum": date_str,
+                            "tid_diff": display_minutes, 
+                            "tid_diff_sec": int(best_diff), 
+                            "minut_spann": f"{first_min_str}' → {third_min_str}'",
+                            "match_id": str(m_id).replace('.0', '')
+                        })
+            
+            # Sortera stenhårt på sekunderna, ta de 50 snabbaste
+            ctx_export["fastest_hattricks"] = sorted(ctx_export["fastest_hattricks"], key=lambda x: x.get('tid_diff_sec', x['tid_diff']))[:50]
+
+        # --- NY 2: LOJALITETEN (Säsonger i rad med mål) ---
+        if not df_g_ctx.empty:
+            df_seasons = df_g_ctx.copy()
+
+            # Hitta rätt säsongskolumn (Säs / Säsnr) för exakt säsongsnummer
+            sas_col = None
+            for col in df_seasons.columns:
+                if str(col).lower() in ['säs', 'säsnr']:
+                    sas_col = col
+                    break
+
+            if sas_col:
+                df_seasons['Season_Nr'] = pd.to_numeric(df_seasons[sas_col], errors='coerce')
+            else:
+                # Fallback om säsongskolumn mot förmodan saknas i df_g_ctx
+                df_seasons['Season_Nr'] = df_seasons['Matchdatum_dt'].dt.year
+
+            def get_season_label(s_nr):
+                s_int = int(s_nr)
+                if 'season_info' in locals() or 'season_info' in globals():
+                    info = season_info.get(s_int) or season_info.get(float(s_int)) or season_info.get(str(s_int))
+                    if isinstance(info, dict) and info.get('name'):
+                        return str(info['name'])
+                return str(s_int)
+
+            # Plocka ut unika, sorterade säsongsnummer per spelare
+            player_unique_seasons = (
+                df_seasons.dropna(subset=['Season_Nr'])
+                .groupby('Namn')['Season_Nr']
+                .unique()
+                .apply(lambda arr: sorted([int(x) for x in arr]))
+                .reset_index()
+            )
+
+            for _, row in player_unique_seasons.iterrows():
+                seasons = row['Season_Nr']
+                if len(seasons) < 2:
+                    continue
+
+                max_streak = 1
+                current_streak = 1
+                start_s = seasons[0]
+                best_start, best_end = seasons[0], seasons[0]
+
+                for i in range(1, len(seasons)):
+                    if seasons[i] == seasons[i - 1] + 1:
+                        current_streak += 1
+                    else:
+                        if current_streak > max_streak:
+                            max_streak = current_streak
+                            best_start = start_s
+                            best_end = seasons[i - 1]
+                        current_streak = 1
+                        start_s = seasons[i]
+
+                # Fånga upp sista sviten
+                if current_streak > max_streak:
+                    max_streak = current_streak
+                    best_start = start_s
+                    best_end = seasons[-1]
+
+                if max_streak >= 3:  # Endast sviter på minst 3 säsonger
+                    streak_clubs_df = df_seasons[
+                        (df_seasons['Namn'] == row['Namn']) &
+                        (df_seasons['Season_Nr'] >= best_start) &
+                        (df_seasons['Season_Nr'] <= best_end)
+                    ]
+                    club_str = ", ".join(streak_clubs_df['Klubb'].dropna().astype(str).str.strip().unique())
+
+                    p_start = get_season_label(best_start)
+                    p_end = get_season_label(best_end)
+                    period_str = p_start if p_start == p_end else f"{p_start}–{p_end}"
+
+                    ctx_export["consecutive_seasons"].append({
+                        "namn": row['Namn'],
+                        "namn_visning": get_display_name(row['Namn']),
+                        "klubb": club_str,
+                        "svit_ar": int(max_streak),
+                        "period": period_str
+                    })
+
+            ctx_export["consecutive_seasons"] = sorted(
+                ctx_export["consecutive_seasons"], key=lambda x: x['svit_ar'], reverse=True
+            )[:100]
+
+            # --- NY 2B: MARATONMANNEN (Totalt antal säsonger med mål) ---
+            # Detta MÅSTE ligga på samma indragsnivå som raden ovanför!
+            ctx_export["total_seasons"] = []
+            for _, row in player_unique_seasons.iterrows():
+                seasons = row['Season_Nr']
+                total_count = len(seasons)
+
+                # Begränsa till spelare med minst 5 säsonger för att hålla listan relevant
+                if total_count >= 5:
+                    p_start = get_season_label(seasons[0])
+                    p_end = get_season_label(seasons[-1])
+                    period_str = p_start if p_start == p_end else f"{p_start}–{p_end}"
+
+                    all_clubs_df = df_seasons[df_seasons['Namn'] == row['Namn']]
+                    club_str = ", ".join(all_clubs_df['Klubb'].dropna().astype(str).str.strip().unique())
+
+                    ctx_export["total_seasons"].append({
+                        "namn": row['Namn'],
+                        "namn_visning": get_display_name(row['Namn']),
+                        "klubb": club_str,
+                        "total_seasons": int(total_count),
+                        "period": period_str
+                    })
+
+            ctx_export["total_seasons"] = sorted(
+                ctx_export["total_seasons"], key=lambda x: (-x['total_seasons'], x['namn'])
+            )[:150]
+
+            # =========================================================
+            # --- NY 4: MÅLKLOCKAN v3.1 (Integrerad med custom_epochs) ---
+            # =========================================================
+            # Bygg en bro mellan årtal och säsongsnummer (säsnr) 
+            year_to_sasnr = {}
+            try:
+                for s in all_seasons:
+                    name = season_info.get(s, {}).get('name', str(s))
+                    year_str = "".join(filter(str.isdigit, str(name)))[:4]
+                    if year_str: year_to_sasnr[int(year_str)] = int(float(s))
+            except: pass
+
+            def parse_match_minute_v3(val):
+                if pd.isna(val): return -1
+                val_str = str(val).replace("'", "").strip()
+                if not val_str or val_str.lower() == 'nan': return -1
+
+                if ':' in val_str:
+                    try: m = int(val_str.split(':')[0]) + 1
+                    except: return -1
+                else:
+                    # Hantera t.ex. "45+2" eller "90+3"
+                    base_str = val_str.split('+')[0].strip()
+                    try: m = int(float(base_str))
+                    except: return -1
+
+                # Mappa övertid (91, 92, 93...) till 90 så de hamnar i 90+-facket
+                if m > 90:
+                    return 90
+                return m
+
+            df_gc_ctx = df_gc_ctx.reset_index(drop=True)
+            df_gc_ctx['Minut_Korrekt'] = df_gc_ctx['Minut'].apply(parse_match_minute_v3)
+            df_gc_ctx = df_gc_ctx.sort_values(by=['Matchdatum_dt', 'Minut_Korrekt'])
+            
+            df_gc_ctx['Mal_Ordning'] = df_gc_ctx.groupby(['Matchdatum_dt', 'Klubb'], dropna=False).cumcount() + 1
+            
+            df_valid_mins = df_gc_ctx[(df_gc_ctx['Minut_Korrekt'] >= 1) & (df_gc_ctx['Minut_Korrekt'] <= 90)]
+            
+            goal_raw_list = []
+            for _, row in df_valid_mins.iterrows():
+                if pd.isna(row['Mal_Ordning']): continue
+                
+                ordning = min(int(row['Mal_Ordning']), 7)
+                
+                goal_year = 0
+                try: goal_year = int(row['Matchdatum_dt'].year)
+                except: pass
+                
+                sas_nr = 0
+                # Kolla först om kolumnen mot förmodan finns
+                for col in row.index:
+                    if str(col).lower() in ['säsnr', 'säs'] and pd.notna(row[col]):
+                        try: sas_nr = int(row[col])
+                        except: pass
+                        break
+                
+                # MAGIN: Om säsnr saknades, översätt direkt via matchdatumet!
+                # Vi kollar även förra året (e.g. 1925 tillhör säsong "1924/25")
+                if sas_nr == 0 and goal_year > 0:
+                    sas_nr = year_to_sasnr.get(goal_year, year_to_sasnr.get(goal_year - 1, 0))
+                
+                goal_raw_list.append({
+                    "m": int(row['Minut_Korrekt']),
+                    "l": str(row['Klubb']),
+                    "s": goal_year,
+                    "sn": sas_nr,
+                    "o": ordning
+                })
+            
+            ctx_export["goal_clock_raw"] = goal_raw_list
+            
+            try: ctx_export["epoch_map"] = custom_epochs
+            except: ctx_export["epoch_map"] = {}
+            
+            print(f"DEBUG {ctx.upper()}: Målklockan v3.2 klar! Länkade {len(goal_raw_list)} mål till exakta epoker.")
+        
+        # --- NY 3: MOTSTÅNDARSKRÄCKEN (Mål mot flest unika lag) ---
+        if not df_g_ctx.empty:
+            df_opponents = df_g_ctx.copy()
+            # Bortalaget är motståndare om spelarens klubb är hemmalaget, och vice versa
+            df_opponents['Opponent'] = df_opponents.apply(lambda r: r['Bortalag'] if r['Klubb'] == r['Hemmalag'] else r['Hemmalag'], axis=1)
+            
+            opp_counts = df_opponents.groupby('Namn')['Opponent'].nunique().reset_index(name='Antal_Motstandare')
+            opp_counts = opp_counts.sort_values('Antal_Motstandare', ascending=False).head(50)
+            
+            for _, row in opp_counts.iterrows():
+                # FIX: Filtrera bort NaN (tomma värden) och säkerställ att allt hanteras som textsträngar innan join
+                p_clubs = ", ".join(df_opponents[df_opponents['Namn'] == row['Namn']]['Klubb'].dropna().astype(str).unique())
+                
+                ctx_export["unique_opponents"].append({
+                    "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "klubb": p_clubs, "antal_motstandare": int(row['Antal_Motstandare']), "aktiv": active_years_dict.get(row['Namn'], "")
+                })
+
+        # --- NY 4: TVÅ KLUBBAR SAMMA SÄSONG ---
+        if not df_g_ctx.empty:
+            df_tc = df_g_ctx.copy()
+
+            def _resolve_season_label(r):
+                # 1. Använd befintlig säsongskolumn om den finns och är giltig
+                #    (före 1959 krävs snedstreck, t.ex. "1954/55" eller "1957/58")
+                for col in ('Säsong', 'Säs', 'Sasong'):
+                    if col in r.index and pd.notna(r[col]):
+                        val = str(r[col]).replace('.0', '').strip()
+                        if len(val) >= 4 and val[:4].isdigit():
+                            start_y = int(val[:4])
+                            if start_y >= 1959 or '/' in val:
+                                return val
+
+                # 2. Reserv: härled exakt säsong från matchdatum (inkl. 1957/58)
+                dt = r['Matchdatum_dt']
+                if pd.isna(dt):
+                    return None
+                y, m = int(dt.year), int(dt.month)
+                if y >= 1959:
+                    return str(y)
+                if (y == 1957 and m >= 7) or y == 1958:
+                    return "1957/58"
+                if m >= 7:
+                    return f"{y}/{str(y + 1)[-2:]}"
+                return f"{y - 1}/{str(y)[-2:]}"
+
+            df_tc['Season_Label'] = df_tc.apply(_resolve_season_label, axis=1)
+
+            # Skapa kolumn för motståndare
+            df_tc['Opponent'] = df_tc.apply(lambda r: r['Bortalag'] if r['Klubb'] == r['Hemmalag'] else r['Hemmalag'], axis=1)
+
+            # Gruppera och räkna antal mål per klubb per säsong och spelare (spara första måldatum för kronologisk klubbordning)
+            season_player_clubs = (
+                df_tc.dropna(subset=['Season_Label'])
+                .groupby(['Season_Label', 'Namn', 'Klubb'], as_index=False)
+                .agg(Mal=('Klubb', 'size'), First_Date=('Matchdatum_dt', 'min'))
+            )
+            club_counts = season_player_clubs.groupby(['Season_Label', 'Namn']).size().reset_index(name='Antal_Klubbar')
+
+            # Filtrera fram de som representerat >= 2 klubbar samma säsong
+            two_clubs = club_counts[club_counts['Antal_Klubbar'] >= 2]
+
+            for _, row in two_clubs.iterrows():
+                s_label = row['Season_Label']
+                p_name = row['Namn']
+
+                # Alla mål för denna spelare denna säsong (för att kolla motståndare)
+                p_matches_this_season = df_tc[(df_tc['Season_Label'] == s_label) & (df_tc['Namn'] == p_name)]
+
+                # Spelarens alla klubbar den säsongen
+                p_clubs_this_season = set(p_matches_this_season['Klubb'].unique())
+
+                # Sammanställ klubb-strängen i kronologisk ordning (första klubben -> nya klubben)
+                p_data = season_player_clubs[
+                    (season_player_clubs['Season_Label'] == s_label) &
+                    (season_player_clubs['Namn'] == p_name)
+                ].sort_values('First_Date')
+
+                club_details = []
+                for _, c_row in p_data.iterrows():
+                    current_club = c_row['Klubb']
+                    goals = int(c_row['Mal'])
+
+                    # Kolla om spelaren gjorde mål mot någon av de andra klubbarna han spelade för samma säsong
+                    other_clubs_played_for = p_clubs_this_season - {current_club}
+
+                    goals_against_other = p_matches_this_season[
+                        (p_matches_this_season['Klubb'] == current_club) &
+                        (p_matches_this_season['Opponent'].isin(other_clubs_played_for))
+                    ]
+
+                    if not goals_against_other.empty:
+                        club_details.append(f"{current_club} ⚔️ ({goals} mål)")
+                    else:
+                        club_details.append(f"{current_club} ({goals} mål)")
+
+                clubs_str = " & ".join(club_details)
+
+                ctx_export["two_clubs_one_season"].append({
+                    "namn": p_name,
+                    "namn_visning": get_display_name(p_name),
+                    "sasong": str(s_label),
+                    "klubbar": clubs_str
+                })
+
+            ctx_export["two_clubs_one_season"] = sorted(
+                ctx_export["two_clubs_one_season"],
+                key=lambda x: (-int(str(x['sasong'])[:4]), x['namn'])
+            )
+
+            # --- NY: MÅLKLOCKAN (Mål per minut) ---
+            # Hämta ut minut-kolumnen och säkerställ att det är heltal
+            minutes_series = pd.to_numeric(df_g_ctx['Minut'], errors='coerce').dropna().astype(int)
+            
+            # Filtrera för säkerhets skull så vi bara har minuter mellan 1 och 90
+            minutes_series = minutes_series[(minutes_series >= 1) & (minutes_series <= 90)]
+            
+            # Räkna hur många mål som gjorts per minut
+            min_counts = minutes_series.value_counts().to_dict()
+            
+            # Bygg en komplett ordbok för min 1 till 90 (så vi får med minuter med 0 mål)
+            full_min_counts = {str(m): min_counts.get(m, 0) for m in range(1, 91)}
+            
+            ctx_export["goal_minutes"] = full_min_counts
+
+        # --- C. LÄNGST TID MELLAN FÖRSTA OCH SISTA MÅL ---
+        period_df = df_g_ctx.groupby('Namn').agg(first_date=('Matchdatum_dt', 'min'), last_date=('Matchdatum_dt', 'max')).reset_index()
+        period_df['Diff_Days'] = (period_df['last_date'] - period_df['first_date']).dt.days
+        longest_period = period_df[period_df['Diff_Days'] > 0].sort_values('Diff_Days', ascending=False).head(50)
+        for _, row in longest_period.iterrows():
+            ctx_export["longest_period"].append({
+                "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "start": str(row['first_date'])[:10], "slut": str(row['last_date'])[:10],
+                "tid": calc_age_string(row['Diff_Days'])
+            })
+
+        # --- D. ÅLDERSREKORD: MÅLSKYTTAR ---
+        df_g_ctx_age = df_g_ctx.merge(df_kron_namn[['Namn', 'Födelsedatum']], on='Namn', how='left')
+        df_g_ctx_age['Födelsedatum_dt'] = pd.to_datetime(df_g_ctx_age['Födelsedatum'], errors='coerce')
+        df_g_ctx_age['Age_Days'] = (df_g_ctx_age['Matchdatum_dt'] - df_g_ctx_age['Födelsedatum_dt']).dt.days
+        age_df = df_g_ctx_age.dropna(subset=['Age_Days']).copy()
+        
+        # --- NYTT: STÄDA BORT ALLA SJÄLVMÅL ---
+        age_df = age_df[~age_df['Namn'].str.lower().str.contains('sjm|självmål', na=False)]
+        if 'Not' in age_df.columns:
+            age_df = age_df[~age_df['Not'].str.lower().str.contains('sjm|självmål', na=False)]
+        # --------------------------------------
+        
+        if not age_df.empty:
+            first_goals_df = age_df.sort_values('Matchdatum_dt').groupby('Namn').first().reset_index()
+            youngest_df = first_goals_df.sort_values('Age_Days').head(50)
+            
+            last_goals_df = age_df.sort_values('Matchdatum_dt', ascending=False).groupby('Namn').first().reset_index()
+            oldest_df = last_goals_df.sort_values('Age_Days', ascending=False).head(50)
+            
+            oldest_first_df = first_goals_df.sort_values('Age_Days', ascending=False).head(50)
+
+            def pack_age_data(data_df, target_list):
+                for _, row in data_df.iterrows():
+                    res = f"{int(row['HM'])}-{int(row['BM'])}" if pd.notnull(row['HM']) and pd.notnull(row['BM']) else ""
+                    mf = f"{row['Hemmalag']} - {row['Bortalag']} {res}".strip()
+                    target_list.append({
+                        "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), "klubb": row['Klubb'], "datum": str(row['Matchdatum'])[:10],
+                        "alder_str": calc_age_string(row['Age_Days']), "matchfakta": mf, 
+                        "aktiv": active_years_dict.get(row['Namn'], ""), 
+                        # NYTT: Lägger till Match-ID för modal-drilldown (använder .get() för maximal säkerhet)
+                        "match_id": str(row.get('Match_ID', str(row.get('Matchnr', '')))).replace('.0', '') 
+                    })
+
+            pack_age_data(youngest_df, ctx_export["youngest_scorers"])
+            pack_age_data(oldest_df, ctx_export["oldest_scorers"])
+            pack_age_data(oldest_first_df, ctx_export["oldest_first_goal"])
+
+            # ==========================================
+            # NYTT: ÅLDERSTRENDER (Genomsnittlig ålder över tid)
+            # ==========================================
+            ctx_export["age_trends"] = {"all": {}, "teams": {}}
+            
+            # Konvertera dagar till år (ex: 25.4 år)
+            age_df['Age_Years'] = age_df['Age_Days'] / 365.25
+            
+            # Skapa decennium-kolumn baserat på matchdatum
+            age_df['Decade'] = (age_df['Matchdatum_dt'].dt.year // 10) * 10
+            age_df['Decade_Str'] = age_df['Decade'].astype(str) + "-talet"
+            
+            # --- ÖVERSÄTT 'Säs' TILL KLARTEXT (ex: "1924/25") ---
+            if 'Säs' in age_df.columns:
+                # 1. Hämta dataramen och ordboken på ett sätt som VS Code INTE varnar för
+                skytt_df = locals().get('df_skyttekungar', globals().get('df_skyttekungar', None))
+                s_info = locals().get('season_info', globals().get('season_info', None))
+                
+                # 2. Utför översättningen
+                if s_info is not None:
+                    age_df['Säsong_Clean'] = age_df['Säs'].apply(lambda x: s_info.get(x, {}).get('name', str(x)))
+                
+                elif skytt_df is not None and 'Säsnr' in skytt_df.columns and 'Säsong' in skytt_df.columns:
+                    sas_dict = skytt_df.set_index('Säsnr')['Säsong'].to_dict()
+                    age_df['Säsong_Clean'] = age_df['Säs'].map(sas_dict)
+                
+                else:
+                    age_df['Säsong_Clean'] = age_df['Säs'].astype(str)
+            else:
+                # Ultimata nödfallet: Fanns inte 'Säs', använd matchdatumets kalenderår
+                age_df['Säsong_Clean'] = age_df['Matchdatum_dt'].dt.year.astype(str)
+                
+            # Tvätta bort eventuella ".0" (om datan tolkats som float i pandas)
+            age_df['Säsong_Clean'] = age_df['Säsong_Clean'].astype(str).str.replace('.0', '', regex=False)
+            # ----------------------------------------------------
+
+            # 1. Hela ligan - Per Säsong
+            agg_season = age_df.groupby('Säsong_Clean').agg(avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Säsong_Clean')
+            ctx_export["age_trends"]["all"]["seasons"] = {
+                "labels": agg_season['Säsong_Clean'].tolist(),
+                "data": [round(x, 2) for x in agg_season['avg_age']],
+                "counts": agg_season['count'].tolist()
+            }
+            
+            # 2. Hela ligan - Per Årtionde
+            agg_decade = age_df.groupby('Decade').agg(Decade_Str=('Decade_Str', 'first'), avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Decade')
+            ctx_export["age_trends"]["all"]["decades"] = {
+                "labels": agg_decade['Decade_Str'].tolist(),
+                "data": [round(x, 2) for x in agg_decade['avg_age']],
+                "counts": agg_decade['count'].tolist()
+            }
+            
+            # 3. Uppdelat per Klubb (Filtrerar ut klubbar med för få mål för att spara plats)
+            team_counts = age_df['Klubb'].value_counts()
+            valid_teams = team_counts[team_counts >= 1].index.tolist() # Sänkt till 1 så alla lag kommer med nu i början!
+            
+            for team in valid_teams:
+                team_df = age_df[age_df['Klubb'] == team]
+                ctx_export["age_trends"]["teams"][team] = {"seasons": {}, "decades": {}}
+                
+                # Klubb - Säsong
+                t_season = team_df.groupby('Säsong_Clean').agg(avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Säsong_Clean')
+                ctx_export["age_trends"]["teams"][team]["seasons"] = {
+                    "labels": t_season['Säsong_Clean'].tolist(), "data": [round(x, 2) for x in t_season['avg_age']], "counts": t_season['count'].tolist()
+                }
+                
+                # Klubb - Årtionde
+                t_decade = team_df.groupby('Decade').agg(Decade_Str=('Decade_Str', 'first'), avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Decade')
+                ctx_export["age_trends"]["teams"][team]["decades"] = {
+                    "labels": t_decade['Decade_Str'].tolist(), "data": [round(x, 2) for x in t_decade['avg_age']], "counts": t_decade['count'].tolist()
+                }
+            
+            # 3. Uppdelat per Klubb (Filtrerar ut klubbar med mindre än 5 mål totalt för att spara plats)
+            team_counts = age_df['Klubb'].value_counts()
+            valid_teams = team_counts[team_counts >= 5].index.tolist()
+            
+            for team in valid_teams:
+                team_df = age_df[age_df['Klubb'] == team]
+                ctx_export["age_trends"]["teams"][team] = {"seasons": {}, "decades": {}}
+                
+                # Klubb - Säsong
+                t_season = team_df.groupby('Säsong_Clean').agg(avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Säsong_Clean')
+                ctx_export["age_trends"]["teams"][team]["seasons"] = {
+                    "labels": t_season['Säsong_Clean'].tolist(), "data": [round(x, 2) for x in t_season['avg_age']], "counts": t_season['count'].tolist()
+                }
+                
+                # Klubb - Årtionde
+                t_decade = team_df.groupby('Decade').agg(Decade_Str=('Decade_Str', 'first'), avg_age=('Age_Years', 'mean'), count=('Namn', 'count')).reset_index().sort_values('Decade')
+                ctx_export["age_trends"]["teams"][team]["decades"] = {
+                    "labels": t_decade['Decade_Str'].tolist(), "data": [round(x, 2) for x in t_decade['avg_age']], "counts": t_decade['count'].tolist()
+                }
+            # ==========================================
+
+        # --- E. ÅLDERSREKORD: UTVISNINGAR ---
+        if not df_kron_utv.empty and 'df_u_ctx' in locals() and not df_u_ctx.empty:
+            utv_age_df = df_u_ctx.dropna(subset=['Age_Days']).copy()
+            if not utv_age_df.empty:
+                first_utv_df = utv_age_df.sort_values('Matchdatum_dt').groupby('Namn').first().reset_index()
+                last_utv_df = utv_age_df.sort_values('Matchdatum_dt', ascending=False).groupby('Namn').first().reset_index()
+
+                pack_age_data(first_utv_df.sort_values('Age_Days').head(50), ctx_export["youngest_red_cards"])
+                pack_age_data(last_utv_df.sort_values('Age_Days', ascending=False).head(50), ctx_export["oldest_red_cards"])
+
+        # --- F. MÅL I FLEST MATCHER I SVIT ---
+        t_matches = []
+        for _, row in df.iterrows():
+            if pd.notnull(row['Matchdatum']):
+                if ctx in ["all", "home"]:
+                    t_matches.append({'Klubb': row['Hemmalag'], 'Match_ID': row['Match_ID'], 'Datum': row['Matchdatum']})
+                if ctx in ["all", "away"]:
+                    t_matches.append({'Klubb': row['Bortalag'], 'Match_ID': row['Match_ID'], 'Datum': row['Matchdatum']})
+
+        df_tm = pd.DataFrame(t_matches)
+        if not df_tm.empty:
+            df_tm['Datum'] = pd.to_datetime(df_tm['Datum'], errors='coerce')
+            df_tm = df_tm.dropna(subset=['Datum']).sort_values(['Klubb', 'Datum'])
+            df_tm['Team_Match_Rank'] = df_tm.groupby('Klubb').cumcount() + 1
+
+            # NYTT: Räkna målen per match istället för att bara droppa dubbletter
+            df_goals_per_match = df_g_ctx.groupby(['Match_ID', 'Namn', 'Klubb']).size().reset_index(name='Antal_Mal')
+            
+            if not df_goals_per_match.empty:
+                df_goals_streak = df_goals_per_match.merge(df_tm[['Match_ID', 'Klubb', 'Team_Match_Rank', 'Datum']], on=['Match_ID', 'Klubb'], how='inner')
+                df_goals_streak = df_goals_streak.sort_values(['Namn', 'Klubb', 'Team_Match_Rank'])
+                
+                df_goals_streak['Rank_Diff'] = df_goals_streak.groupby(['Namn', 'Klubb'])['Team_Match_Rank'].diff().fillna(1)
+                df_goals_streak['Streak_ID'] = (df_goals_streak['Rank_Diff'] > 1).cumsum()
+
+                # NYTT: Summera 'Antal_Mal' under sviten
+                streak_aggs = df_goals_streak.groupby(['Namn', 'Klubb', 'Streak_ID']).agg(
+                    Streak=('Match_ID', 'count'),
+                    Totalt_Mal=('Antal_Mal', 'sum'),
+                    Start_Datum=('Datum', 'min'),
+                    Slut_Datum=('Datum', 'max')
+                ).reset_index()
+
+                top_streaks = streak_aggs[streak_aggs['Streak'] >= 3].sort_values('Streak', ascending=False).head(50)
+                
+                for _, row in top_streaks.iterrows():
+                    start_str = str(row['Start_Datum'])[:10]
+                    slut_str = str(row['Slut_Datum'])[:10]
+                    period_str = f"{start_str} → {slut_str}"
+                    
+                    ctx_export["streaks"].append({
+                        "namn": row['Namn'], "namn_visning": get_display_name(row['Namn']), 
+                        "klubb": row['Klubb'], 
+                        "svit": int(row['Streak']), 
+                        "totalt_mal": int(row['Totalt_Mal']), # Expotera totala antalet mål!
+                        "period": period_str
+                    })
+
+        # --- G. MINUTSVITER (DEFENSIVT & OFFENSIVT) ---
+        # FIX: Tvinga alla mål till faktiska siffror (tomma strängar '' och text blir NaN)
+        df_streak = df.copy()
+        df_streak['HM'] = pd.to_numeric(df_streak['HM'], errors='coerce')
+        df_streak['BM'] = pd.to_numeric(df_streak['BM'], errors='coerce')
+        df_sorted = df_streak.dropna(subset=['Matchdatum', 'HM', 'BM']).sort_values('Matchdatum')
+        
+        all_teams_raw = pd.concat([df_sorted['Hemmalag'], df_sorted['Bortalag']]).dropna().unique().tolist()
+        all_teams = [str(x) for x in all_teams_raw]
+        
+        # 1. Bygg snabbuppslagning för exakta mål-minuter direkt från målskyttarna
+        from collections import defaultdict
+        scored_dict = defaultdict(list)
+        conceded_dict = defaultdict(list)
+        gk_conceded_dict = defaultdict(list)
+        
+        # Säkra baskolumner för merge
+        base_cols_svit = ['Match_ID', 'Hemmalag', 'Bortalag']
+        if has_gk: base_cols_svit.extend(['Hemmamålvakt', 'Bortamålvakt'])
+        
+        df_all_goals = df_kron_malskyttar.merge(df[base_cols_svit], on='Match_ID', how='left')
+        
+        for _, row in df_all_goals.iterrows():
+            scoring_team = str(row.get('Klubb', ''))
+            if scoring_team == 'nan' or not scoring_team: continue
+            
+            m_id = str(row.get('Match_ID', '')).replace('.0', '')
+            conceding_team = str(row['Bortalag']) if scoring_team == str(row['Hemmalag']) else str(row['Hemmalag'])
+            
+            # Säkra upp om parse_minute_calc returnerar sekunder (som vi gjorde i Snabba Hattricks)
+            raw_min = parse_minute_calc(row['Minut'])
+            c_min = int(raw_min // 60) if raw_min > 200 else int(raw_min)
+            
+            scored_dict[(m_id, scoring_team)].append(c_min)
+            conceded_dict[(m_id, conceding_team)].append(c_min)
+            
+            if has_gk:
+                is_conceder_home = (conceding_team == str(row['Hemmalag']))
+                conceding_gk = str(row['Hemmamålvakt']) if is_conceder_home else str(row['Bortamålvakt'])
+                if conceding_gk and conceding_gk != 'nan':
+                    gk_conceded_dict[(m_id, conceding_gk)].append(c_min)
+
+        # 2. Huvudmotorn
+        # 2. Huvudmotorn (OBEGRÄNSAD - Tillåter flera sviter från samma lag/målvakt)
+        def calculate_hybrid_streak(focus_type, entity_list):
+            streaks = []
+            for entity in entity_list:
+                
+                # --- HÄR ÄR MAGIN: Filtrera matcherna utifrån kontexten (ctx) ---
+                if focus_type in ['team_no_score', 'team_no_concede']:
+                    if ctx == 'home':
+                        e_matches = df_sorted[df_sorted['Hemmalag'] == entity]
+                    elif ctx == 'away':
+                        e_matches = df_sorted[df_sorted['Bortalag'] == entity]
+                    else:
+                        e_matches = df_sorted[(df_sorted['Hemmalag'] == entity) | (df_sorted['Bortalag'] == entity)]
+                else: # För målvakter
+                    if ctx == 'home':
+                        e_matches = df_sorted[df_sorted['Hemmamålvakt'] == entity]
+                    elif ctx == 'away':
+                        e_matches = df_sorted[df_sorted['Bortamålvakt'] == entity]
+                    else:
+                        e_matches = df_sorted[(df_sorted['Hemmamålvakt'] == entity) | (df_sorted['Bortamålvakt'] == entity)]
+                # ----------------------------------------------------------------
+                
+                if e_matches.empty: continue
+                
+                abs_min_counter = 0
+                goal_events = [0] # Karriärens start (i aktuell kontext)
+                match_timelines = []
+                
+                for _, m in e_matches.iterrows():
+                    m_id = str(m.get('Match_ID', m.get('Matchnr', ''))).replace('.0', '')
+                    is_home = (m['Hemmalag'] == entity) if focus_type != 'gk_no_concede' else (m['Hemmamålvakt'] == entity)
+                    
+                    if focus_type == 'team_no_score':
+                        target_goals = int(m['HM']) if is_home else int(m['BM'])
+                        match_goals = scored_dict.get((m_id, str(entity)), [])
+                    elif focus_type == 'team_no_concede':
+                        target_goals = int(m['BM']) if is_home else int(m['HM'])
+                        match_goals = conceded_dict.get((m_id, str(entity)), [])
+                    else: # gk_no_concede
+                        target_goals = int(m['BM']) if is_home else int(m['HM'])
+                        match_goals = gk_conceded_dict.get((m_id, str(entity)), [])
+                        
+                    start_abs = abs_min_counter
+                    end_abs = abs_min_counter + 90
+                    match_timelines.append((m_id, start_abs, end_abs, m['År']))
+                    
+                    if target_goals > 0:
+                        if len(match_goals) > 0:
+                            for g_min in match_goals:
+                                goal_events.append(start_abs + min(g_min, 90))
+                        else:
+                            goal_events.extend([start_abs + 1, start_abs + 90])
+                            
+                    abs_min_counter += 90
+                
+                goal_events.append(abs_min_counter) 
+                goal_events = sorted(list(set(goal_events)))
+                
+                for i in range(1, len(goal_events)):
+                    diff = goal_events[i] - goal_events[i-1]
+                    
+                    if diff > 270: 
+                        c_start = goal_events[i-1]
+                        c_end = goal_events[i]
+                        
+                        streak_match_ids = []
+                        streak_years = []
+                        helt_nollade_count = 0
+                        
+                        for m_id, s_abs, e_abs, m_year in match_timelines:
+                            if e_abs > c_start and s_abs < c_end:
+                                streak_match_ids.append(m_id)
+                                if m_year not in streak_years: streak_years.append(m_year)
+                                
+                                if c_start <= s_abs and c_end >= e_abs:
+                                    helt_nollade_count += 1
+                                    
+                        if len(streak_match_ids) > 0:
+                            ar_str = f"{streak_years[0]}-{streak_years[-1]}" if len(streak_years) > 1 else str(streak_years[0])
+                            
+                            streaks.append({
+                                "namn": str(entity),
+                                "namn_visning": get_display_name(str(entity)) if focus_type == 'gk_no_concede' else str(entity),
+                                "ar": ar_str,
+                                "antal": len(streak_match_ids),
+                                "nollade": helt_nollade_count,
+                                "minuter": diff,
+                                "match_ids": ",".join(streak_match_ids)
+                            })
+            
+            return sorted(streaks, key=lambda x: x['minuter'], reverse=True)[:50]
+
+        ctx_export["team_no_concede"] = calculate_hybrid_streak('team_no_concede', all_teams)
+        ctx_export["team_no_score"] = calculate_hybrid_streak('team_no_score', all_teams)
+        
+        if has_gk:
+            all_gks_raw = pd.concat([df_sorted['Hemmamålvakt'], df_sorted['Bortamålvakt']]).dropna().unique().tolist()
+            all_gks = [str(x) for x in all_gks_raw]
+            ctx_export["gk_no_concede"] = calculate_hybrid_streak('gk_no_concede', all_gks)
+        else:
+            ctx_export["gk_no_concede"] = []
+
+        # Spara undan denna kontext (all, home eller away) i huvudobjektet
+        kronologi_export[ctx] = ctx_export
+       
+except Exception as e:
+    import traceback
+    print(f"INFO: Kunde inte bygga kronologi. Fel: {e}\n{traceback.format_exc()}")
+    kronologi_export = {"all": {}, "home": {}, "away": {}}
+
 # Förbered JSON data
-json_match_data = df.to_json(orient="records", force_ascii=False, date_format="iso")
 json_teams_data = json.dumps(all_teams, ensure_ascii=False)
 json_seasons_data = json.dumps(all_seasons, ensure_ascii=False)
 json_season_info = json.dumps(season_info, ensure_ascii=False)
 json_decades_data = json.dumps(decades, ensure_ascii=False)
 json_custom_epochs_data = json.dumps(custom_epochs, ensure_ascii=False)
 json_team_merits_data = json.dumps(team_merits, ensure_ascii=False)
+
+# NYTT: Lägg till den kronologiska datan
+json_kronologi_data = json.dumps(kronologi_export, ensure_ascii=False)
 
 # ==========================================
 # 3. HTML / FRONTEND
@@ -595,6 +2050,21 @@ html_template = """
         .sortable-th { cursor: pointer; user-select: none; }
         .sortable-th:hover { background-color: #e2e8f0; }
         .tooltip-container:hover .tooltip-content { display: block; }
+    
+    /* Tvinga mörk text och tydlig bakgrund på mellanrubriker & val i aktiva rullistor */
+#player-records-select optgroup,
+#team-records-select optgroup {
+    background-color: #f1f5f9; /* Ljusgrå bakgrund (slate-100) */
+    color: #0f172a;            /* Mörk text (slate-900) */
+    font-weight: 800;
+}
+
+#player-records-select option,
+#team-records-select option {
+    background-color: #ffffff;
+    color: #1e293b;            /* Mörk text (slate-800) */
+    font-weight: 500;
+}
     </style>
 </head>
 <body class="bg-slate-50 text-slate-800 font-sans min-h-screen">
@@ -616,15 +2086,17 @@ html_template = """
         <div class="max-w-7xl mx-auto px-4 flex overflow-x-auto custom-scroll">
             <button onclick="switchTab('h2h')" id="btn-h2h" class="tab-btn active whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Head-to-Head</button>
             <button onclick="switchTab('search')" id="btn-search" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Matchsök / Historik</button>
+            <button onclick="switchTab('tables')" id="btn-tables" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Tabeller</button>
             <button onclick="switchTab('records')" id="btn-records" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Topplistor</button>
             <button onclick="switchTab('streaks')" id="btn-streaks" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Långa sviter</button>
-            <button onclick="switchTab('tables')" id="btn-tables" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Tabeller</button>
+            <button onclick="switchTab('results')" id="btn-results" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-blue-700">Matchresultat</button>
+            <button onclick="switchTab('scorers'); initScorers();" id="btn-scorers" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-blue-700">Målskyttar</button>
+            <button onclick="switchTab('referees')" id="btn-referees" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-blue-700">Domare</button>
             <button onclick="switchTab('profiles')" id="btn-profiles" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Säsongens Profiler</button>
             <button onclick="switchTab('strength')" id="btn-strength" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Säsongsstyrka</button>
             <button onclick="switchTab('goldrace')" id="btn-goldrace" class="tab-btn whitespace-nowrap py-4 px-6 text-amber-600 font-bold hover:text-amber-700 bg-amber-50">Toppstriden</button>
             <button onclick="switchTab('analysis')" id="btn-analysis" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-orange-600">Förutsägbarhet</button>
-            <button onclick="switchTab('results')" id="btn-results" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-blue-700">Matchresultat</button>
-            <button onclick="switchTab('referees')" id="btn-referees" class="tab-btn whitespace-nowrap py-4 px-6 text-slate-500 hover:text-blue-700">Domare</button>
+            
         </div>
     </nav>
 
@@ -719,7 +2191,7 @@ html_template = """
                         <input type="text" id="search-round" placeholder="T.ex. 15" class="w-full border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-orange-500">
                     </div>
                     <div class="flex gap-2 w-full">
-                <div class="flex-1">
+                <div claflik 3ss="flex-1">
                     <label class="block text-sm font-medium text-slate-700 mb-1">Lag</label>
                     <!-- NYTT: Logiken körs direkt i onchange! Inga externa funktioner behövs. -->
                     <select id="search-team" onchange="document.getElementById('div-search-venue').style.display = this.value ? 'block' : 'none'; if(!this.value){document.getElementById('search-venue').value='ALLA'}; performSearch()" class="w-full border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-blue-500">
@@ -785,6 +2257,7 @@ html_template = """
             <div class="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
                 <button id="btn-view-match" onclick="toggleRecordsView('match')" class="px-4 py-2 bg-white text-slate-800 shadow-sm rounded-md font-bold text-sm transition-all">🛡️ Matchrekord (Lag)</button>
                 <button id="btn-view-players" onclick="toggleRecordsView('players')" class="px-4 py-2 text-slate-500 hover:text-slate-700 rounded-md font-bold text-sm transition-all">⚽ Skyttar & Priser</button>
+                <button id="btn-view-events" onclick="toggleRecordsView('events')" class="px-4 py-2 text-slate-500 hover:text-slate-700 rounded-md font-bold text-sm transition-all whitespace-nowrap">⚡ Händelser</button>
                 <button id="btn-view-ref" onclick="toggleRecordsView('ref')" class="px-4 py-2 text-slate-500 hover:text-slate-700 rounded-md font-bold text-sm transition-all whitespace-nowrap">⚖️ Domarrekord</button>
                 <button id="btn-view-arena" onclick="toggleRecordsView('arena')" class="px-4 py-2 text-slate-500 hover:text-slate-700 rounded-md font-bold text-sm transition-all whitespace-nowrap">🏟️ Arenor</button>
             </div>
@@ -947,6 +2420,8 @@ html_template = """
                 <option value="Arena_Nuvarande">Nuvarande namn (Aggregerat)</option>
                 <option value="Arena_Historisk">Unika namn (Historiskt)</option>
                 <option value="Ort">Ort (Stadsnivå)</option>
+                <!-- NYTT: Lag-perspektivet -->
+                <option value="Lag">Klubbhistorik (Hemmaarenor)</option>
             </select>
 
             <!-- 2. Arenalistan (Fylls automatiskt) -->
@@ -956,8 +2431,13 @@ html_template = """
         </div>
     </div>
     <!-- NYTT: Informationsruta som visas när flera namn är inblandade -->
-    <div id="arena-aliases-info" class="hidden mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg text-sm text-blue-800 shadow-sm leading-relaxed">
-        <!-- Texten fylls dynamiskt av JavaScript -->
+    <div id="arena-aliases-info" class="hidden mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg text-sm text-blue-800 shadow-sm leading-relaxed"></div>
+    
+    <!-- ========================================== -->
+    <!-- NYTT: ARENA SUMMARY BOX -->
+    <!-- ========================================== -->
+    <div id="arena-summary-box" class="hidden mb-4 grid grid-cols-2 md:grid-cols-4 gap-4">
+        <!-- Rutorna fylls av JS -->
     </div>
     
     <div class="bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden">
@@ -966,6 +2446,424 @@ html_template = """
                 <thead id="arena-record-thead" class="text-xs text-slate-500 bg-slate-100 uppercase border-b border-slate-200">
                 </thead>
                 <tbody id="arena-record-tbody">
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+<!-- CONTAINER 6: HÄNDELSER & SVITER -->
+        <div id="records-events-container" class="hidden">
+            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b-2 border-slate-200 pb-2 mt-6 mb-2 gap-3">
+                <h2 class="text-xl font-black text-slate-800 uppercase tracking-wider flex items-center gap-2">⚡ Händelser & Sviter</h2>
+                
+                <div class="flex flex-col sm:flex-row gap-3 items-center">
+                    
+                    <!-- NYTT: Smart Switch (Döljs automatiskt om man inte kollar på sviter) -->
+                    <label id="toggle-unique-streaks-label" class="hidden items-center cursor-pointer gap-2 bg-white px-3 py-1.5 rounded-lg border border-slate-300 shadow-sm transition-colors hover:bg-slate-50">
+                        <div class="relative">
+                            <input type="checkbox" id="toggle-unique-streaks" class="sr-only" onchange="window.renderEventRecords()">
+                            <div class="block bg-slate-300 w-8 h-5 rounded-full transition-colors" id="toggle-bg"></div>
+                            <div class="dot absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-transform" id="toggle-dot"></div>
+                        </div>
+                        <span class="text-xs font-bold text-slate-700">Endast Personbästa</span>
+                    </label>
+                    <!-- NYTT: SWITCH: UPPÄMTNINGAR -->
+<div id="comeback-switches-container" class="hidden flex items-center gap-3">
+    <label class="flex items-center cursor-pointer gap-2 bg-white px-3 py-1.5 border border-slate-200 rounded-lg shadow-sm hover:bg-slate-50 transition-colors">
+        <div class="relative">
+            <input type="checkbox" id="toggle-comeback-type" class="sr-only" onchange="window.renderEventRecords()">
+            <div class="block bg-emerald-500 w-10 h-6 rounded-full transition-colors toggle-bg"></div>
+            <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition-transform"></div>
+        </div>
+        <div class="text-xs font-bold text-slate-700 select-none w-32" id="comeback-label-text">Visar: Vändning till Vinst</div>
+    </label>
+</div>
+
+                    <!-- DEMOGRAFI SWITCH: Matchår vs Födelseår -->
+                    <div id="demografi-time-toggle" class="hidden bg-slate-100 p-0.5 rounded-lg flex items-center shadow-sm">
+    <button id="btn-demografi-match" class="px-2 py-1 text-sm font-bold bg-white text-slate-800 shadow rounded-md transition-all whitespace-nowrap" onclick="if(window.switchDemografiTime) window.switchDemografiTime('match')">
+        📅 När matchen spelades
+    </button>
+    <button id="btn-demografi-birth" class="px-2 py-1 text-sm font-bold text-slate-500 hover:text-slate-700 transition-all whitespace-nowrap" onclick="if(window.switchDemografiTime) window.switchDemografiTime('birth')">
+        👶 När spelaren föddes
+    </button>
+</div>
+
+<!-- NYTT: SWITCHES: MÅLEXPLOSIONER -->
+<div id="explosion-switches-container" class="hidden flex flex-wrap items-center gap-3">
+    <select id="select-explosion-window" onchange="window.renderEventRecords()" class="bg-white border border-slate-200 text-slate-700 text-xs rounded-lg focus:ring-rose-500 focus:border-rose-500 p-1.5 font-bold shadow-sm">
+        <option value="10">Inom 10 minuter</option>
+        <option value="15" selected>Inom 15 minuter</option>
+        <option value="30">Inom 30 minuter</option>
+        <option value="45">Inom 45 minuter</option>
+    </select>
+    
+    <label class="flex items-center cursor-pointer gap-2 bg-white px-3 py-1.5 border border-slate-200 rounded-lg shadow-sm hover:bg-slate-50 transition-colors">
+        <div class="relative">
+            <input type="checkbox" id="toggle-explosion-scope" class="sr-only" onchange="window.renderEventRecords()">
+            <div class="block bg-rose-500 w-10 h-6 rounded-full transition-colors toggle-bg"></div>
+            <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition-transform"></div>
+        </div>
+        <div class="text-xs font-bold text-slate-700 select-none w-24" id="explosion-label-text">Fokus: Ett specifikt lag</div>
+    </label>
+</div>
+                    <!-- NYTT: Smart Switch för Ledningsbyten (Döljs automatiskt om man inte kollar på svängningar) -->
+<label id="toggle-single-swings-label" class="hidden items-center cursor-pointer gap-2 bg-white px-3 py-1.5 rounded-lg border border-slate-300 shadow-sm transition-colors hover:bg-slate-50">
+    <div class="relative">
+        <input type="checkbox" id="toggle-single-swings" class="sr-only" onchange="window.renderEventRecords()">
+        <div class="block bg-slate-300 w-8 h-5 rounded-full transition-colors" id="toggle-swings-bg"></div>
+        <div class="dot absolute left-1 top-1 bg-white w-3 h-3 rounded-full transition-transform" id="toggle-swings-dot"></div>
+    </div>
+    <span class="text-xs font-bold text-slate-700">Visa 1 ledningsbyte</span>
+</label>
+
+<style>
+    #toggle-single-swings:checked ~ #toggle-swings-bg { background-color: #0ea5e9; }
+    #toggle-single-swings:checked ~ #toggle-swings-dot { transform: translateX(100%); }
+</style>
+<!-- NYA FILTER FÖR SKYTTELIGAN (Kopplade till renderEventRecords) -->
+<div id="topscorer-filters" class="hidden flex flex-wrap items-center gap-2 mt-2 md:mt-0 ml-2">
+    
+    <!-- Typ av tidsfilter -->
+    <!-- NYTT: Lade till renderEventRecords() här! -->
+    <select id="ts-time-type" onchange="updateTsTimeValues(); renderEventRecords()" class="px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold text-slate-700 bg-white shadow-sm outline-none focus:ring-2 focus:ring-indigo-500">
+        <option value="season">Per Säsong</option>
+        <option value="decade">Per Årtionde</option>
+    </select>
+    
+    <!-- Värde (Fylls av JS med ex: 1924/25 eller 1920-talet) -->
+    <!-- NYTT: Ersatte renderDinVy() med renderEventRecords() -->
+    <select id="ts-time-value" onchange="updateTsClubs(); renderEventRecords()" class="px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold text-indigo-700 bg-indigo-50 shadow-sm outline-none focus:ring-2 focus:ring-indigo-500">
+    </select>
+
+    <!-- Klubb (Fylls av JS baserat på vilka lag som spelade den valda tiden) -->
+    <!-- NYTT: Ersatte renderDinVy() med renderEventRecords() -->
+    <select id="ts-club-value" onchange="renderEventRecords()" class="px-3 py-2 border border-slate-300 rounded-lg text-sm font-bold text-slate-700 bg-white shadow-sm outline-none focus:ring-2 focus:ring-indigo-500">
+        <option value="ALL">Alla Klubbar</option>
+    </select>
+
+</div>
+
+
+                    <style>
+                        #toggle-unique-streaks:checked ~ #toggle-bg { background-color: #0ea5e9; } /* Tailwind Blue-500 */
+                        #toggle-unique-streaks:checked ~ #toggle-dot { transform: translateX(100%); }
+                    </style>
+
+                    <!-- Hemma/Borta-filtret -->
+                    <select id="event-location-filter" onchange="window.current_event_location=this.value; window.renderEventRecords();" class="bg-slate-100 border border-slate-300 text-slate-800 text-sm rounded-lg focus:ring-slate-500 focus:border-slate-500 block p-2 font-bold outline-none cursor-pointer w-full sm:w-auto shadow-sm transition-colors">
+                        <option value="all">🏟️ Alla matcher</option>
+                        <option value="home">🏠 Endast Hemma</option>
+                        <option value="away">🚌 Endast Borta</option>
+                    </select>
+                    
+                    <!-- NYTT: Decennium-filter för Vilda Svängningar -->
+                    <select id="event-decade-filter" onchange="window.renderEventRecords();" class="hidden bg-slate-100 border border-slate-300 text-slate-800 text-sm rounded-lg focus:ring-slate-500 focus:border-slate-500 p-2 font-bold outline-none cursor-pointer w-full sm:w-auto shadow-sm transition-colors">
+                        <option value="all">📅 Alla decennier</option>
+                        <option value="2000">2000-talet</option>
+                        <option value="2010">2010-talet</option>
+                        <option value="2020">2020-talet</option>
+                    </select>
+                    <!-- NYTT: Säsongsfilter -->
+                    <select id="event-season-filter" onchange="renderEventRecords()" class="hidden bg-slate-100 border border-slate-300 text-slate-800 text-sm rounded-lg focus:ring-slate-500 focus:border-slate-500 p-2 font-bold outline-none cursor-pointer shadow-sm transition-colors">
+                        <option value="ALLA">-- Alla Säsonger --</option>
+                    </select>
+                    
+                    <div class="flex flex-col sm:flex-row gap-3 w-full">
+    
+    <!-- RULLISTA 1: SPELARE & INDIVIDER (SUPERETTAN) -->
+    <select id="player-records-select" onchange="switchEventView(this, 'team-records-select')" class="bg-indigo-50 border border-indigo-200 text-indigo-900 text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 block p-2 font-bold outline-none cursor-pointer w-full shadow-sm transition-colors">
+        <option value="" disabled selected>👤 Välj Spelarstatistik...</option>
+        
+        <optgroup label="Målskyttar: Volym & Betydelse">
+            <option value="most_goals">Flest gjorda mål totalt</option>
+            <option value="most_matches_scored">Mål i flest antal matcher</option>
+            <option value="most_gwg">Flest matchavgörande mål (GWG)</option>
+            <option value="tiebreaker">Direkt avgörande (Sista målet vinner)</option>
+            <option value="equalizer">Poängräddare (Sista målet ger kryss)</option>
+            <option value="most_penalties">Flest straffmål</option>
+            <option value="most_clubs_scored">Mål för flest olika klubbar</option>
+            <option value="sole_scorer">Enmansarmén (Gjorde matchens samtliga mål)</option>
+            <option value="event_skytteligan">🏆 Skytteligan (Per tid & Klubb)</option>
+        </optgroup>
+        
+        <optgroup label="Spel i fel bur & Utvisningar">
+            <option value="most_own_goals">Flest självmål</option>
+            <option value="most_red_cards">Flest utvisningar totalt</option>
+        </optgroup>
+        
+        <optgroup label="Åldersrekord (Mål & Rött kort)">
+            <option value="youngest_scorers">Yngsta målskyttarna</option>
+            <option value="oldest_scorers">Äldsta målskyttarna</option>
+            <option value="oldest_first_goal">Äldst vid sitt första mål</option>
+            <option value="youngest_red_cards">Yngsta utvisade spelarna</option>
+            <option value="oldest_red_cards">Äldsta utvisade spelarna</option>
+        </optgroup>
+        
+        <optgroup label="👤 Spelardemografi & Kultur">
+            <option value="name_evolution">👤 Namnens Evolution (Trender)</option>
+            <option value="surname_evolution">🏷️ Efternamnens Evolution (Trender)</option>
+            <option value="rae_analysis">Födelsemånad (Relative Age Effect)</option>
+            <option value="career_window">Karriärfönster (Längst aktiv tid)</option>
+            <option value="demografi_wonders">One-Season Wonders (Kometerna)</option>
+            <option value="demografi_loyalty">Klubbnomader & Ikoner</option>
+            <option value="demografi_mentor">Mentorn & Lärlingen (Åldersgap)</option>
+            <option value="demografi_age_trends">Åldersutveckling (Graf & Tabell)</option>
+            <option value="demografi_wave">Generationsvågen (Area Chart)</option>
+        </optgroup>
+    </select>
+
+    <!-- RULLISTA 2: LAG, KRONOLOGI & DRAMATIK (SUPERETTAN) -->
+    <select id="team-records-select" onchange="switchEventView(this, 'player-records-select')" class="bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm rounded-lg focus:ring-emerald-500 focus:border-emerald-500 block p-2 font-bold outline-none cursor-pointer w-full shadow-sm transition-colors">
+        <option value="" disabled selected>🏟️ Välj Lag & Matchdramatik...</option>
+        
+        <optgroup label="Matchdramatik & Karaktär">
+            <option value="team_comebacks">Comebacks (Vinster efter underläge)</option>
+            <option value="team_collapses">Kollapser (Förluster trots ledning)</option>
+            <option value="max_comebacks">Största upphämtningarna (Max. underläge)</option>
+            <option value="team_first_goal_win">Matchöppnare (Vinst-% vid första målet)</option>
+            <option value="team_first_goal_loss">Kämparna (Vinst-% trots insläppt 1:a mål)</option>
+            <option value="lead_swings">Vilda Svängningar (Flest ledningsbyten)</option>
+            <option value="goal_explosions">Målexplosioner (Flest mål på kortast tid)</option>
+            <option value="team_late_00_breakers">Noll-Noll Dödarna (Sena mål bryter 0-0)</option>
+            <option value="team_zero_stats">🚫🛡️ Mållösa matcher & Hållna nollor (Lag)</option>
+            <option value="team_special_goals">🎯 Straffar & Självmål (Lagnivå)</option>
+            <option value="team_redcards">🟥 Utvisningar (Lagnivå)</option>
+            <option value="referee_penalties">⚖️ Domare: Straffmål</option>
+            <option value="referee_redcards">🟥 Domare: Utvisningar</option>
+        </optgroup>
+        
+        <optgroup label="Tid, Kronologi & Sviter">
+            <option value="calendar_stats">📅 Kalender & Rytm (Månader & Dagar)</option>
+            <option value="goal_clock">⏱️ Målklockan (Utveckling över tid)</option>
+            <option value="season_goal_avg">📈 Mål- & Publiksnitt per säsong (Graf)</option>
+            <option value="streaks">Mål i flest matcher i svit</option>
+            <option value="fastest_goals">Snabbaste mål från matchstart</option>
+            <option value="most_goals_match">Flest mål i en och samma match</option>
+            <option value="hattricks">Flest Hattricks totalt (3+ mål)</option>
+            <option value="consecutive_hattricks">Hattricks i flest raka matcher</option>
+            <option value="fastest_hattricks">Snabba Hattricks (1:a till 3:e mål)</option>
+            <option value="longest_period">Längst tid mellan första och sista mål</option>
+            <option value="total_seasons">Maratonmannen (Mål i flest säsonger)</option>
+            <option value="consecutive_seasons">Lojaliteten (Mål i flest raka säsonger)</option>
+            <option value="consecutive_team_goals">Egotrippen (Lagets mål av samma spelare)</option>
+            <option value="events_buddy">Målduon (Kompis-statistiken)</option>
+            <option value="unique_opponents">Motståndarskräcken (Mål mot flest klubbar)</option>
+            <option value="two_clubs_one_season">Klubbyten (Mål för flera klubbar 1 säsong)</option>
+        </optgroup>
+
+        <optgroup label="Minutrekord (Nollor & Torka)">
+            <option value="team_no_concede">Lag: Längst tid utan insläppt mål (Min)</option>
+            <option value="team_no_score">Lag: Längst tid utan att göra mål (Min)</option>
+            <option value="age_trends">📈 Ålderstrender över tid</option>
+        </optgroup>
+        <optgroup label="Kuriosa & Special">
+            <option value="last_round_specials">🏁 Sista omgången: Specialmöten</option>
+            <option value="first_last_goals">⏳ Första & Sista mål (Milstolpar)</option>
+            <option value="same_minute_goals">⏱️ Mål i samma minut (Exkl. 45' & 90')</option>
+            <option value="same_day_curiosa">📅 Kuriosa: Samma dag</option>
+            <option value="on_this_day">📆 På denna dag (Almanacka)</option>
+        </optgroup>
+    </select>
+    <select id="same-day-subview" onchange="renderEventRecords()" class="hidden border border-indigo-300 bg-indigo-50 text-indigo-900 font-semibold rounded-md px-3 py-2 text-sm focus:ring-indigo-500">
+    <optgroup label="⚽ Mål & Resultat">
+        <option value="most_goals">🚀 Målrikaste speldagen (Flest mål)</option>
+        <option value="highest_avg">📈 Högst målsnitt (Minst 4 matcher)</option>
+        <option value="most_00">🔒 Flest 0–0-matcher samma dag</option>
+        <option value="deja_vu">👯 Déjà vu-dagen (Flest identiska resultat)</option>
+        <option value="unique_scorers">👥 Flest unika målskyttar samma dag</option>
+        <option value="hattricks">🎩 Hattrick-dagen (Flest 3+-målsskyttar)</option>
+    </optgroup>
+    <optgroup label="🟨 Drama, Disciplin & Målvakter">
+        <option value="penalties">🎯 Strafforgien (Flest straffmål)</option>
+        <option value="red_cards">🟥 Kortregnet (Flest utvisningar)</option>
+        <option value="own_goals">🤦 Självmålsdagen (Flest självmål)</option>
+        <option value="clean_sheets">🧤 Målvakternas dag (Flest hållna nollor)</option>
+    </optgroup>
+    <optgroup label="👥 Publik & Inramning">
+        <option value="most_attendance">🏟️ Största fotbollsdagen (Flest åskådare)</option>
+        <option value="highest_avg_attendance">📊 Högst publiksnitt (Minst 4 matcher)</option>
+    </optgroup>
+    <optgroup label="📝 Namne-kuriosa">
+        <option value="same_name_day">👯‍♂️ Samma namn, olika spelare (Samma dag)</option>
+        <option value="same_name_match">⚡ Samma namn i samma match</option>
+        <option value="same_firstname_day">📛 Förnamnsdominans (Flest mål / förnamn)</option>
+        <option value="same_surname_day">🏷️ Efternamnsdominans (Flest mål / efternamn)</option>
+    </optgroup>
+    <optgroup label="Arkiv & Översikt">
+        <option value="all_days_desc">🗂️ Alla speldagar (Senaste först)</option>
+    </optgroup>
+</select>
+<select id="otd-month-filter" onchange="renderEventRecords()" class="hidden border border-indigo-300 bg-indigo-50 text-indigo-900 font-semibold rounded-md px-3 py-2 text-sm focus:ring-indigo-500">
+    <option value="all">📅 Alla månader (Hela året)</option>
+    <option value="03">❄️ Mars</option>
+    <option value="04">🌱 April</option>
+    <option value="05">🌱 Maj</option>
+    <option value="06">☀️ Juni</option>
+    <option value="07">☀️ Juli</option>
+    <option value="08">🍂 Augusti</option>
+    <option value="09">🍂 September</option>
+    <option value="10">🍂 Oktober</option>
+    <option value="11">❄️ November</option>
+    <option value="12">❄️ December</option>
+</select>
+<select id="first-last-subview" onchange="renderEventRecords()" class="hidden border border-indigo-300 bg-indigo-50 text-indigo-900 font-semibold rounded-md px-3 py-2 text-sm focus:ring-indigo-500">
+    <optgroup label="Sista mål">
+        <option value="last_goal_season">🏁 Sista målet per säsong</option>
+        <option value="last_goal_champ">🏆 Seriesegrarens sista mål</option>
+        <option value="last_goal_relegated">⬇️ Degraderade lags sista mål</option>
+        <option value="last_goal_team">⏳ Lagets absolut sista mål (Hittills)</option>
+    </optgroup>
+    <optgroup label="Första mål">
+        <option value="first_goal_season">🚦 Första målet per säsong</option>
+        <option value="first_goal_champ">🏆 Seriesegrarens första mål</option>
+        <option value="first_goal_newcomer">🚀 Första mål för nya lag i serien (Uppifrån/Nerifrån)</option>
+        <option value="first_goal_team">🐣 Lagets absolut första mål (Debutmål)</option>
+    </optgroup>
+</select>
+</div>
+                </div>
+            </div>
+
+    <!-- ========================================== -->
+    <!-- MÅLKLOCKAN v2.0 CONTAINER (Gömd som standard) -->
+    <!-- ========================================== -->
+    <div id="goal-clock-container" class="hidden bg-slate-50 border border-slate-200 rounded-lg p-6 mb-8 shadow-sm">
+        <div class="flex flex-col xl:flex-row justify-between items-start xl:items-center mb-6 gap-4 border-b border-slate-200 pb-4">
+            <div>
+                <h3 class="font-bold text-slate-700 text-lg flex items-center gap-2">⏱️ Målklockan <span class="bg-blue-100 text-blue-700 text-[10px] uppercase px-2 py-0.5 rounded-full font-black tracking-widest">Interaktiv</span></h3>
+                <p class="text-xs text-slate-500 mt-1">Filtrera på lag, säsong och målets ordning i matchen.</p>
+            </div>
+            
+            <div class="flex flex-col sm:flex-row gap-3 w-full xl:w-auto items-center">
+                <!-- NYA FILTER -->
+                <select id="gc-team-filter" onchange="window.renderGoalClockChart()" class="bg-white border border-slate-300 text-slate-700 text-xs rounded focus:ring-blue-500 focus:border-blue-500 p-1.5 font-semibold w-full sm:w-32 shadow-sm">
+                    <option value="all">Alla Lag</option>
+                    <!-- Fylls dynamiskt av JS -->
+                </select>
+                <select id="gc-season-filter" onchange="window.renderGoalClockChart()" class="bg-white border border-slate-300 text-slate-700 text-xs rounded focus:ring-blue-500 focus:border-blue-500 p-1.5 font-semibold w-full sm:w-28 shadow-sm">
+                    <option value="all">Alla Säsonger & Epoker</option>
+                    <!-- Fylls helt dynamiskt av JavaScriptet -->
+                </select>
+                <select id="gc-order-filter" onchange="window.renderGoalClockChart()" class="bg-white border border-slate-300 text-slate-700 text-xs rounded focus:ring-blue-500 focus:border-blue-500 p-1.5 font-semibold w-full sm:w-32 shadow-sm">
+                    <option value="all">Alla Mål i matchen</option>
+                    <option value="1">1:a Målet</option>
+                    <option value="2">2:a Målet</option>
+                    <option value="3">3:e Målet</option>
+                    <option value="4">4:e Målet</option>
+                    <option value="5">5:e Målet</option>
+                    <option value="6">6:e Målet</option>
+                    <option value="7">7:e Målet (eller mer)</option>
+                    <!-- NYTT: Sista målet -->
+                    <option value="last">Sista målet i matchen</option>
+                </select>
+
+                <!-- SWITCH FÖR TABELL/DIAGRAM OCH TIDS-KNAPPAR -->
+                <div class="flex items-center gap-4 ml-auto">
+                    <!-- Tabell-switch -->
+                    <label class="flex items-center gap-1.5 cursor-pointer text-xs font-bold text-slate-600 bg-white border border-slate-300 px-2 py-1 rounded shadow-sm hover:bg-slate-100 transition-colors">
+                        <input type="checkbox" id="gc-view-toggle" onchange="window.toggleGoalClockView()" class="cursor-pointer rounded border-slate-400 text-blue-600 focus:ring-blue-500">
+                        <span>Visa Tabell</span>
+                    </label>
+
+                    <!-- Intervall-knappar -->
+                    <div class="flex bg-white p-1 rounded border border-slate-200 text-xs shadow-sm">
+                        <button onclick="window.current_gc_interval=45; window.renderGoalClockChart();" id="btn-gc-45" class="px-3 py-1 rounded text-slate-500 hover:text-slate-800 transition-colors font-semibold">Halvlek</button>
+                        <button onclick="window.current_gc_interval=15; window.renderGoalClockChart();" id="btn-gc-15" class="px-3 py-1 rounded bg-blue-100 text-blue-700 font-bold transition-colors">15m</button>
+                        <button onclick="window.current_gc_interval=5; window.renderGoalClockChart();" id="btn-gc-5" class="px-3 py-1 rounded text-slate-500 hover:text-slate-800 transition-colors font-semibold">5m</button>
+                        <button onclick="window.current_gc_interval=1; window.renderGoalClockChart();" id="btn-gc-1" class="px-3 py-1 rounded text-slate-500 hover:text-slate-800 transition-colors font-semibold">1m</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- DIAGRAM (Standard) -->
+        <div id="gc-chart-wrapper" class="relative h-80 w-full">
+            <canvas id="goalClockCanvas"></canvas>
+        </div>
+
+        <!-- TABELL (Dold som standard) -->
+        <div id="gc-table-wrapper" class="hidden overflow-y-auto max-h-96 custom-scroll border border-slate-200 rounded shadow-inner bg-white">
+            <table class="w-full text-sm text-left">
+                <thead class="bg-slate-800 text-slate-200 sticky top-0 z-10">
+                    <tr>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px]">Tidsintervall</th>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px] text-blue-300">Antal Mål</th>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px] text-slate-300">Andel (%)</th>
+                    </tr>
+                </thead>
+                <tbody id="gc-table-body" class="divide-y divide-slate-100">
+                    <!-- Fylls dynamiskt av JS -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+    
+    <!-- ========================================== -->
+    <!-- ÅLDERSTRENDER CONTAINER -->
+    <!-- ========================================== -->
+    <div id="age-trends-container" class="bg-slate-50 border border-slate-200 rounded-lg p-6 mb-8 shadow-sm">
+        <div class="flex flex-col xl:flex-row justify-between items-start xl:items-center mb-6 gap-4 border-b border-slate-200 pb-4">
+            <div>
+                <h3 class="font-bold text-slate-700 text-lg flex items-center gap-2">📈 Ålderstrender <span class="bg-indigo-100 text-indigo-700 text-[10px] uppercase px-2 py-0.5 rounded-full font-black tracking-widest">Utveckling</span></h3>
+                <p class="text-xs text-slate-500 mt-1">Följ snittåldern på målskyttar över tid för hela ligan eller specifika lag.</p>
+            </div>
+            
+            <div class="flex flex-col sm:flex-row gap-3 w-full xl:w-auto items-center">
+                <!-- FILTER -->
+                <select id="at-team-filter" onchange="window.renderAgeTrendsChart()" class="bg-white border border-slate-300 text-slate-700 text-xs rounded focus:ring-indigo-500 focus:border-indigo-500 p-1.5 font-semibold w-full sm:w-40 shadow-sm">
+                    <option value="all">Hela Superettan</option>
+                    <!-- Fylls dynamiskt av JS -->
+                </select>
+                
+                <select id="at-time-filter" onchange="window.renderAgeTrendsChart()" class="bg-white border border-slate-300 text-slate-700 text-xs rounded focus:ring-indigo-500 focus:border-indigo-500 p-1.5 font-bold w-full sm:w-32 shadow-sm">
+                    <option value="season">Per Säsong</option>
+                    <option value="decade">Per Årtionde</option>
+                </select>
+
+                <!-- SWITCH FÖR TABELL/DIAGRAM -->
+                <div class="flex items-center gap-4 ml-auto">
+                    <label class="flex items-center gap-1.5 cursor-pointer text-xs font-bold text-slate-600 bg-white border border-slate-300 px-2 py-1 rounded shadow-sm hover:bg-slate-100 transition-colors">
+                        <input type="checkbox" id="at-view-toggle" onchange="window.toggleAgeTrendsView()" class="cursor-pointer rounded border-slate-400 text-indigo-600 focus:ring-indigo-500">
+                        <span>Visa Tabell</span>
+                    </label>
+                </div>
+            </div>
+        </div>
+
+        <!-- DIAGRAM -->
+        <div id="at-chart-wrapper" class="relative h-80 w-full">
+            <canvas id="ageTrendsCanvas"></canvas>
+        </div>
+
+        <!-- TABELL (Dold som standard) -->
+        <div id="at-table-wrapper" class="hidden overflow-y-auto max-h-96 custom-scroll border border-slate-200 rounded shadow-inner bg-white">
+            <table class="w-full text-sm text-left">
+                <thead class="bg-slate-800 text-slate-200 sticky top-0 z-10">
+                    <tr>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px]">Tidsperiod</th>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px] text-indigo-300">Snittålder</th>
+                        <th class="px-4 py-3 text-center font-bold tracking-widest uppercase text-[10px] text-slate-400">Antal analyserade mål</th>
+                    </tr>
+                </thead>
+                <tbody id="at-table-body" class="divide-y divide-slate-100">
+                    <!-- Fylls dynamiskt av JS -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- ========================================== -->
+    <!-- TABELLENS BEHÅLLARE (Visas som standard) -->
+    <!-- ========================================== -->
+    <div id="event-record-table-wrapper" class="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-sm mb-8">
+        <div class="overflow-y-auto max-h-[600px] lg:max-h-[800px] xl:max-h-[80vh]">
+            <table class="w-full text-left text-sm whitespace-nowrap">
+                <thead id="event-record-thead" class="bg-slate-800 text-xs text-white uppercase sticky top-0 shadow-sm z-10">
+                    <!-- Fylls i av JavaScript -->
+                </thead>
+                <tbody id="event-record-tbody" class="divide-y divide-slate-100">
+                    <!-- Fylls i av JavaScript -->
                 </tbody>
             </table>
         </div>
@@ -1065,7 +2963,7 @@ html_template = """
                         </div>
                         <div>
                             <label class="block text-sm font-medium text-slate-700 mb-1">Poäng/Seger</label>
-                            <select id="table-points" onchange="if(!document.getElementById('table-results').classList.contains('hidden')){ if(document.getElementById('table-title').innerText.includes('Maratontabell')) renderDynamicAllTimeTable(); else calculateLeagueTable(); }" class="w-full border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-orange-500">
+                            <select id="table-points" onchange="if(!document.getElementById('table-results').classList.contains('hidden')){ let t = document.getElementById('table-title').innerText; if(t.includes('Maratontabell')) renderDynamicAllTimeTable(); else if(t.includes('Mini-liga')) renderMiniLeagueTable(); else calculateLeagueTable(); }" class="w-full border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-orange-500">
                                 <option value="3">3 p</option><option value="2">2 p</option>
                             </select>
                         </div>
@@ -1081,6 +2979,37 @@ html_template = """
                             <select id="table-epoch" class="w-2/3 border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-orange-500"></select>
                             <button onclick="renderDynamicAllTimeTable()" class="w-1/3 bg-slate-800 hover:bg-slate-900 text-white font-medium py-2 px-4 rounded-md shadow-sm text-sm">Visa Maraton</button>
                         </div>
+                    </div>
+                    <!-- NYTT: INBÖRDES MINI-LIGA (HÖGERHALVAN AV RAD 2) -->
+                    <div class="md:col-span-2 md:border-l md:border-slate-100 md:pl-4">
+                        <label class="block text-sm font-medium text-slate-700 mb-1">Inbördes Mini-liga (För vald säsong)</label>
+                        <div class="flex gap-2">
+                            <select id="table-minileague" class="w-2/3 border border-slate-300 rounded-md p-2 bg-slate-50 focus:ring-indigo-500 font-medium text-slate-700">
+                                <optgroup label="Tabellplacering (Sluttabell)">
+                                    <option value="TOP4">🏆 Topp 4 (Inbördes möten)</option>
+                                    <option value="BOT4">🔻 Botten 4 (Inbördes möten)</option>
+                                    <option value="FORM5">🔥 Formligan (Sista 5 matcherna)</option>
+                                    <optgroup label="Nya lag i serien (Inbördes)">
+                                        <option value="NEWCOMERS">🌱 Alla nya i serien</option>
+                                        <option value="NEWCOMERS_DOWN">⬇️ Nedflyttade från Allsvenskan</option>
+                                        <option value="NEWCOMERS_UP">⬆️ Uppflyttade från Ettan</option>
+                                    </optgroup>
+                                </optgroup>
+                                <optgroup label="Regionala Derbyligor">
+                                    <option value="REG_STHLM">👑 Stockholmslag</option>
+                                    <option value="REG_GBG">⚓ Göteborgslag</option>
+                                    <option value="REG_SKANE">🌾 Skånelag</option>
+                                    <option value="REG_OSTERGOTLAND">🦁 Östgötalag</option>
+                                    <option value="REG_SMALAND">🌲 Smålandslag</option>
+                                    <option value="REG_HALLAND">🏖️ Hallandslag</option>
+                                    <option value="REG_MALARDALEN">🏰 Mälardalslag</option>
+                                    <option value="REG_NORRLAND">❄️ Norrlandslag</option>
+                                    <option value="REG_BRUKEN">⚙️ Bruksortslag</option>
+                                </optgroup>
+                            </select>
+                            <button onclick="renderMiniLeagueTable()" class="w-1/3 bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 px-4 rounded-md shadow-sm text-sm transition-colors">Visa</button>
+                        </div>
+                        <p class="text-[11px] text-slate-400 mt-2">Räknar enbart inbördes matcher mellan de utvalda lagen under vald säsong.</p>
                     </div>
                 </div>
             </div>
@@ -1248,22 +3177,15 @@ html_template = """
         <section id="tab-analysis" class="tab-content">
     <div class="bg-white p-6 rounded-lg shadow-sm border border-slate-200 mb-6">
         <div class="flex justify-between items-start mb-4">
-            <div>
-                <h2 class="text-xl font-bold mb-1">Har serien "satt sig"?</h2>
-                <p class="text-slate-500 text-sm max-w-3xl">Mät tabellens förutsägbarhet över tid. Välj mellan att se utvecklingen i en graf eller jämföra säsonger vid en specifik skärningspunkt (kronologiskt, bakifrån eller i % av säsongen).</p>
-            </div>
-            <div class="tooltip-container relative cursor-pointer z-50">
-                <div class="bg-blue-100 text-blue-800 rounded-full w-8 h-8 flex items-center justify-center font-bold font-serif">i</div>
-                <div class="tooltip-content hidden absolute right-0 top-10 w-80 bg-slate-800 text-white text-xs p-4 rounded shadow-xl">
-                    <p class="font-bold mb-2 text-sm text-blue-300">Analysmetoder & Perspektiv:</p>
-                    <p class="mb-2"><span class="font-bold text-emerald-400">Positionsfel (MAE):</span> Visar hur många placeringar lagen i snitt ligger ifrån sin slutgiltiga placering. Ett lägre värde är mer förutsägbart. Ett värde på 1.5 betyder att lagen i snitt skiljer sig 1.5 placeringar från facit.</p>
-                    <p class="mb-2"><span class="font-bold text-emerald-400">Spearmans Korrelation:</span> Värde mellan -1 och 1. Värdet 1.0 betyder att tabellen är 100% identisk med sluttabellen. Allt över 0.8 anses vara ett mycket starkt samband med sluttabellen.</p>
-                    <p class="mb-2"><span class="font-bold text-blue-300">Nedräkning (-N):</span> Ställer säsonger sida vid sida utifrån antal omgångar kvar (t.ex. -5 omgångar kvar för både 12- och 16-lagsserier).</p>
-                    <p><span class="font-bold text-blue-300">Säsongsproportion (%):</span> Jämför seriens status vid 25%, 50% (halvtid) och 75% spelade matcher.</p><br>
-                    <p><span class="font-bold text-blue-300">Delstrider (Topp/Botten 3):</span> Rankingen skalas om från 1 till 3 internt för dessa lag innan Spearmans beräknas, för att säkerställa att värdet håller sig strikt inom -1 till 1.</p>
+                    <div>
+                        <h2 class="text-xl font-bold mb-1">Har serien "satt sig"?</h2>
+                        <p class="text-slate-500 text-sm max-w-3xl">Mät tabellens förutsägbarhet över tid. Välj mellan att se utvecklingen i en graf eller jämföra säsonger vid en specifik skärningspunkt (kronologiskt, bakifrån eller i % av säsongen).</p>
+                    </div>
+                    <!-- NY KLICKBAR i-KNAPP (Samma stil som Mästarbältet) -->
+                    <button onclick="document.getElementById('predictability-info-modal').classList.remove('hidden')" class="w-8 h-8 rounded-full bg-blue-100 text-blue-800 font-bold font-serif flex items-center justify-center hover:bg-blue-200 hover:text-blue-900 transition-colors shadow-sm" title="Läs om analysmetoderna">
+                        i
+                    </button>
                 </div>
-            </div>
-        </div>
 
         <div class="flex gap-4 mb-6 border-b border-slate-200 pb-2">
             <button onclick="toggleAnalysisMode('chart')" id="btn-mode-chart" class="font-bold text-blue-600 border-b-2 border-blue-600 px-2 pb-1 transition-colors">Utveckling över omgångar</button>
@@ -1297,6 +3219,7 @@ html_template = """
                     <option value="all">Hela tabellen</option>
                     <option value="top">Toppstriden (3 lag)</option>
                     <option value="bottom">Bottenstriden (3 lag)</option>
+                    <option value="winner">Seriesegraren (1 lag)</option>
                 </select>
             </div>
 
@@ -1309,6 +3232,14 @@ html_template = """
     <div id="analysis-results" class="hidden">
         <div id="analysis-warning" class="hidden mb-4 p-4 rounded-md text-sm border"></div>
         <div id="analysis-chart-container" class="bg-white p-6 rounded-lg shadow-sm border border-slate-200 mb-6">
+            <!-- NYTT: Knappar för att byta mätvärde i grafen -->
+            <div class="flex justify-between items-center mb-4">
+                <h3 class="font-bold text-slate-700">Utvecklingskurva</h3>
+                <div class="flex bg-slate-100 p-1 rounded-lg border border-slate-200 text-sm">
+                    <button onclick="window.predictChartMetric='mae'; updatePredictChart()" id="btn-metric-mae" class="px-4 py-1.5 rounded font-bold bg-white text-blue-700 shadow-sm transition-colors">Positionsfel (MAE)</button>
+                    <button onclick="window.predictChartMetric='spearman'; updatePredictChart()" id="btn-metric-spearman" class="px-4 py-1.5 rounded font-bold text-slate-500 hover:text-slate-800 transition-colors">Spearmans Korrelation</button>
+                </div>
+            </div>
             <div class="relative h-96 w-full"><canvas id="analysisChart"></canvas></div>
         </div>
         <div id="analysis-comparison-table" class="hidden bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden mb-6">
@@ -1328,7 +3259,7 @@ html_template = """
                 </table>
             </div>
         </div>
-        <div id="analysis-details" class="hidden bg-slate-800 rounded-lg shadow-lg border border-slate-700 p-6 text-white mb-6">
+        <div id="analysis-details" class="hidden bg-slate-800 rounded-lg shadow-lg border border-slate-700 p-6 text-white mb-6">Total Målskörd
             <div class="flex justify-between items-end mb-6">
                 <div>
                     <h3 class="text-xl font-bold text-blue-300" id="details-title">Omgång X</h3>
@@ -1386,6 +3317,12 @@ html_template = """
                         <span class="absolute left-3 top-2.5 text-slate-400">🔍</span>
                     </div>
                 </div>
+                <!-- ========================================== -->
+                <!-- NYTT: SUMMARYBOX FÖR MÅLVAKTER OCH DOMARE  -->
+                <!-- ========================================== -->
+                <div id="referees-summary" class="hidden mb-4 p-4 rounded-xl border border-blue-100 bg-gradient-to-r from-blue-50 to-white flex flex-col sm:flex-row justify-between items-center shadow-sm">
+                    <!-- Denna HTML fylls i dynamiskt av JavaScript (renderGkRef) -->
+                </div>
 
                 <!-- Tabell -->
                 <div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
@@ -1398,6 +3335,125 @@ html_template = """
                 </div>
             </div>
         </section>
+
+        <!-- FLIK 12: Målskyttar -->
+<section id="tab-scorers" class="tab-content hidden">
+    <div class="max-w-7xl mx-auto px-4 py-2">
+        
+        <!-- Kontrollpanel för Målskyttar -->
+        <div class="bg-white rounded-lg shadow-sm border border-slate-200 p-4 mb-6">
+            
+            <!-- Övre raden: Huvudknappar och Sök -->
+            <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-4">
+        
+                <!-- Vänster: Flikarna -->
+                <div class="flex items-center gap-2 bg-slate-100 p-1 rounded-lg w-fit">
+                    <button id="btn-mode-total" onclick="setScorerTabMode('total')" class="px-5 py-2 text-sm font-bold rounded-md transition-all bg-blue-600 text-white shadow-sm">
+                        ⚽ Total Målskörd
+                    </button>
+                    <button id="btn-mode-opp" onclick="setScorerTabMode('opp')" class="px-5 py-2 text-sm font-bold rounded-md transition-all text-slate-500 hover:text-slate-800 hover:bg-slate-200">
+                        🎯 Motståndare
+                    </button>
+                </div>
+        
+                <!-- Höger: Sökrutan -->
+                <div class="relative w-full md:w-96">
+                    <input type="text" id="scorer-search" onkeyup="renderScorers()" placeholder="Sök spelare, klubb eller motståndare..." class="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm">
+                    <span class="absolute left-3 top-2.5 text-slate-400">🔍</span>
+                </div>
+        
+            </div>
+
+            <!-- Nedre raden: Avancerade Filter (Grid) -->
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+                
+                <!-- Säsong -->
+                <select id="scorer-season" onchange="window.scorer_season=this.value; renderScorers()" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium text-slate-700 bg-slate-50">
+                    <option value="ALL">Alla säsonger</option>
+                    <!-- Fylls på dynamiskt av JavaScript -->
+                </select>
+
+                <!-- Fas -->
+                <select id="scorer-fas" onchange="window.scorer_fas=this.value; renderScorers()" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium text-slate-700 bg-slate-50">
+                    <option value="ALL">Alla matcher</option>
+                    <option value="GRUND">Endast Grundserien</option>
+                    <option value="MASTER">Endast Mästerskapsserien</option>
+                </select>
+
+                <!-- Hemma / Borta -->
+                <select id="scorer-venue" onchange="window.scorer_venue=this.value; renderScorers()" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium text-slate-700 bg-slate-50">
+                    <option value="ALL">Hemma & Borta</option>
+                    <option value="HOME">Endast Hemmaplan</option>
+                    <option value="AWAY">Endast Bortaplan</option>
+                </select>
+
+                <!-- Halvlek, Utfall & Prestation -->
+                <select id="scorer-half" onchange="window.scorer_half=this.value; renderScorers()" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium text-slate-700 bg-slate-50">
+                    <optgroup label="Tid i matchen">
+                        <option value="ALL">Alla tider & utfall</option>
+                        <option value="1">1:a halvlek (1-45')</option>
+                        <option value="2">2:a halvlek (46-90'+)</option>
+                        <option value="FIRST_15">Första kvarten (1-15')</option>
+                        <option value="LAST_15">Sista kvarten (76-90'+)</option>
+                        <option value="FIRST_GOAL">Första målet i matchen (1-0, 0-1)</option>
+                        <option value="LAST_GOAL">Sista målet i matchen</option>
+                    </optgroup>
+                    <optgroup label="Prestation">
+                        <option value="HAT_TRICK">Endast Hattricks (3+ mål i samma match)</option>
+                    </optgroup>
+                    <optgroup label="Matchutfall (När målet gjordes)">
+                        <option value="OUTCOME_WIN">Mål i segermatcher</option>
+                        <option value="OUTCOME_DRAW">Mål i oavgjorda matcher</option>
+                        <option value="OUTCOME_LOSS">Mål i förlustmatcher</option>
+                    </optgroup>
+                    <optgroup label="Spelar-facit (Hela karriären)">
+                        <option value="PLAYER_ONLY_WINS">Endast mål vid seger (100% vinst)</option>
+                        <option value="PLAYER_NO_LOSS">Aldrig mål vid förlust (0% förlust)</option>
+                    </optgroup>
+                </select>
+
+                <!-- Typ av Mål -->
+                <select id="scorer-type" onchange="window.scorer_type=this.value; renderScorers()" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium text-slate-700 bg-slate-50">
+                    <option value="NO_OWN" selected>Alla mål (Exkl. självmål)</option>
+                    <option value="ALL">Alla mål (Inkl. självmål)</option>
+                    <option value="GWG">Endast GWG (Matchavgörande)</option>
+                    <option value="PENALTY">Endast Straffmål</option>
+                    <option value="OWN">Endast Självmål</option>
+                    <option value="SOLE_SCORER">Enmansarmén</option>
+                    <option value="UTV">🔴 Har blivit utvisad (Rött kort)</option>
+                </select>
+
+            </div>
+        </div>
+
+        <!-- Ghost Switch för annullerade matcher (Slimmad och högerjusterad) -->
+<!--        <div class="flex justify-end mb-4 mt-2">
+            <label class="flex items-center gap-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-md cursor-pointer transition-colors shadow-sm">
+                <input type="checkbox" id="toggle-annulled-scorers" onchange="renderScorers()" class="rounded border-amber-300 text-amber-600 focus:ring-amber-500 w-3.5 h-3.5 mt-0.5">
+                <span>Inkludera annullerade matcher (ex. MFF 1933) i skyttestatistiken</span>
+            </label>
+        </div> -->
+
+        <!-- Tabell -->
+        <!-- Dynamisk Summeringsbox -->
+        <div id="scorer-summary" class="bg-blue-50/50 border border-blue-100 text-blue-900 px-5 py-4 rounded-lg mb-4 flex justify-between items-center shadow-sm hidden">
+            <!-- Fylls i av JavaScript -->
+        </div>
+        <div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
+            <div class="max-h-[70vh] overflow-y-auto custom-scroll">
+                <table class="w-full text-sm text-left whitespace-nowrap">
+                    <thead id="scorer-head" class="bg-slate-800 text-slate-200 sticky top-0 z-10">
+                        <!-- JS genererar rubriker (t.ex. Spelare, Klubb, Mål, GWG, Straffar, Snittminut) -->
+                    </thead>
+                    <tbody id="scorer-body" class="divide-y divide-slate-100">
+                        <!-- JS genererar rader -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        
+    </div>
+</section>
 
         <!-- MODAL FÖR SVIT-MATCHER -->
         <div id="streak-modal" class="hidden fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
@@ -1416,6 +3472,32 @@ html_template = """
                 </div>
             </div>
         </div>
+        <!-- 📆 MODAL: PÅ DENNA DAG -->
+<div id="on-this-day-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div class="flex items-center gap-3">
+                <span id="otd-season-badge" class="text-xs font-bold px-2.5 py-1 rounded-full bg-white/15"></span>
+                <h3 id="otd-modal-title" class="text-lg font-extrabold tracking-tight"></h3>
+            </div>
+            <button onclick="closeOnThisDayModal()" class="text-slate-300 hover:text-white text-2xl font-bold leading-none">&times;</button>
+        </div>
+        <div id="otd-modal-body" class="p-6 overflow-y-auto space-y-6 bg-slate-50"></div>
+    </div>
+</div>
+<!-- 🏆 MODAL: LAGETS SÄSONGSHISTORIK (FRÅN MARATONTABELLEN) -->
+<div id="marathon-team-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div>
+                <h3 id="mtm-modal-title" class="text-lg font-extrabold tracking-tight"></h3>
+                <p id="mtm-modal-subtitle" class="text-xs text-slate-300 mt-0.5"></p>
+            </div>
+            <button onclick="closeMarathonTeamModal()" class="text-slate-300 hover:text-white text-2xl font-bold leading-none">&times;</button>
+        </div>
+        <div id="mtm-modal-body" class="p-4 sm:p-6 overflow-y-auto bg-slate-50"></div>
+    </div>
+</div>
     </main>
 
     <script>
@@ -1430,12 +3512,32 @@ html_template = """
         const REF_INFO = %%REF_INFO_JSON%%;
         const TOP_SCORERS = %%TOP_SCORERS_JSON%%;
         const FIRST_SCORERS = %%FIRST_SCORERS_JSON%%; // <-- NY: Fångar upp premiärmålskyttarna från Python!
-        
+        const SCORER_INFO = %%SCORER_INFO_JSON%%;
+
+        // NYTT: Lägg till den här raden precis under dina andra const!
+        const KRONOLOGI_DATA = %%KRONOLOGI_DATA_JSON%%;
+
         let currentOverviewData = []; let currentOverviewSort = { col: 'played', asc: false }; let currentStreakMatches = {}; 
         let globalAllStreaks = []; 
         let ALL_TIME_TABLE = []; let TEAM_RANKS = {}; let TEAM_ALLTIME_PPG = {}; let analysisChartInstance = null; let globalAnalysisData = {}; 
         let analysisMode = 'chart'; let globalSeasonRanks = {}; let globalSeasonTeams = []; let trendChartInstance = null;
         let currentStrengthData = []; let currentStrengthSort = { col: 'index', asc: false };
+
+        window.matchesPersonSearch = function(rawName, searchRaw, infoSource, extraText = '') {
+    if (!searchRaw) return true;
+    const q = String(searchRaw).toLowerCase().trim();
+    if (!q) return true;
+
+    const nameStr = String(rawName || '');
+    const displayStr = typeof window.formatPersonName === 'function' ? window.formatPersonName(nameStr) : nameStr;
+    const info = (infoSource && infoSource[nameStr]) ? infoSource[nameStr] : null;
+    const nyttRaw = info && info.NyttNamn ? String(info.NyttNamn) : '';
+    const nyttDisplay = (nyttRaw && typeof window.formatPersonName === 'function') ? window.formatPersonName(nyttRaw) : nyttRaw;
+    const nick = info && info.Smeknamn ? String(info.Smeknamn) : '';
+
+    const haystack = `${nameStr} ${displayStr} ${nyttRaw} ${nyttDisplay} ${nick} ${extraText}`.toLowerCase();
+    return haystack.includes(q);
+};
 
         function formatDate(val, fallbackYear) {
             if (val === null || val === "" || val === undefined) return fallbackYear || '-';
@@ -1592,10 +3694,17 @@ html_template = """
                             // Kolla vad din bygg-knapp för profiler anropar (t.ex. renderProfiles() eller buildProfiles())
                             if (typeof renderProfiles === 'function') renderProfiles(); 
                         }
+            if (tabId === 'scorers') {
+                initScorers();
+            }
         }
 
         function populateAllDropdowns() {
-            let teamOpts = ''; TEAMS.forEach(team => { teamOpts += `<option value="${team}">${team}</option>`; });
+            // NYTT: Vi tar hela TEAMS-arrayen och sorterar den strikt svenskt (Å, Ä, Ö)
+            const sortedTeams = [...TEAMS].sort((a, b) => a.localeCompare(b, 'sv'));
+    
+            // NYTT: Loopa över den NYA, sorterade listan istället för originalet
+            let teamOpts = ''; sortedTeams.forEach(team => { teamOpts += `<option value="${team}">${team}</option>`; });
             document.getElementById('h2h-team-a').innerHTML = '<option value="">-- Välj ett lag --</option>' + teamOpts;
             document.getElementById('h2h-team-b').innerHTML = '<option value="">-- Välj ett lag --</option>' + teamOpts;
             document.getElementById('search-team').innerHTML = '<option value="">-- Alla lag --</option>' + teamOpts;
@@ -1663,36 +3772,90 @@ html_template = """
         }
 
         function updateSearchTeamDropdown() {
-            const season = document.getElementById('search-season').value; const targetSelect = document.getElementById('search-team');
-            const currentTargetValue = targetSelect.value;
-            if (!season) {
-                let teamOpts = '<option value="">-- Alla lag --</option>'; TEAMS.forEach(team => { teamOpts += `<option value="${team}">${team}</option>`; });
-                targetSelect.innerHTML = teamOpts; targetSelect.value = currentTargetValue; return;
-            }
-            const validTeams = new Set();
-            MATCH_DATA.forEach(m => { if (String(m.Säs) === String(season)) { validTeams.add(m.Hemmalag); validTeams.add(m.Bortalag); } });
-            const activeTeams = TEAMS.filter(t => validTeams.has(t)); const inactiveTeams = TEAMS.filter(t => !validTeams.has(t));
-            let html = '<option value="">-- Alla lag --</option>';
-            if (activeTeams.length > 0) { html += '<optgroup label="Spelade i Superettan denna säsong">'; activeTeams.forEach(t => { html += `<option value="${t}">${t}</option>`; }); html += '</optgroup>'; }
-            if (inactiveTeams.length > 0) { html += '<optgroup label="Spelade ej i Superettan" disabled>'; inactiveTeams.forEach(t => { html += `<option value="${t}">${t}</option>`; }); html += '</optgroup>'; }
-            targetSelect.innerHTML = html; targetSelect.value = validTeams.has(currentTargetValue) ? currentTargetValue : "";
-        }
+    const season = document.getElementById('search-season').value; 
+    const targetSelect = document.getElementById('search-team');
+    const currentTargetValue = targetSelect.value;
+    
+    // Säkerhetskopiera och sortera hela listan med svensk bokstavsordning
+    const sortedTeams = [...TEAMS].sort((a, b) => a.localeCompare(b, 'sv'));
+    
+    if (!season) {
+        let teamOpts = '<option value="">-- Alla lag --</option>'; 
+        sortedTeams.forEach(team => { teamOpts += `<option value="${team}">${team}</option>`; });
+        targetSelect.innerHTML = teamOpts; 
+        targetSelect.value = currentTargetValue; 
+        return;
+    }
+    
+    const validTeams = new Set();
+    MATCH_DATA.forEach(m => { 
+        if (String(m.Säs) === String(season)) { 
+            validTeams.add(m.Hemmalag); 
+            validTeams.add(m.Bortalag); 
+        } 
+    });
+    
+    // Filtrera och tvinga fram svensk sortering (Å, Ä, Ö) på resultaten
+    const activeTeams = TEAMS.filter(t => validTeams.has(t)).sort((a, b) => a.localeCompare(b, 'sv')); 
+    const inactiveTeams = TEAMS.filter(t => !validTeams.has(t)).sort((a, b) => a.localeCompare(b, 'sv'));
+    
+    let html = '<option value="">-- Alla lag --</option>';
+    if (activeTeams.length > 0) { 
+        html += '<optgroup label="Spelade i serien denna säsong">'; 
+        activeTeams.forEach(t => { html += `<option value="${t}">${t}</option>`; }); 
+        html += '</optgroup>'; 
+    }
+    if (inactiveTeams.length > 0) { 
+        html += '<optgroup label="Spelade ej i serien" disabled>'; 
+        inactiveTeams.forEach(t => { html += `<option value="${t}">${t}</option>`; }); 
+        html += '</optgroup>'; 
+    }
+    
+    targetSelect.innerHTML = html; 
+    targetSelect.value = validTeams.has(currentTargetValue) ? currentTargetValue : "";
+}
 
-        function updateOpponentDropdown(sourceId, targetId) {
-            const sourceTeam = document.getElementById(sourceId).value; const targetSelect = document.getElementById(targetId);
-            const currentTargetValue = targetSelect.value;
-            if (!sourceTeam) {
-                let options = '<option value="">-- Välj ett lag --</option>'; TEAMS.forEach(team => { options += `<option value="${team}">${team}</option>`; });
-                targetSelect.innerHTML = options; targetSelect.value = currentTargetValue; return;
-            }
-            const opponents = new Set();
-            MATCH_DATA.forEach(m => { if (m.Hemmalag === sourceTeam) opponents.add(m.Bortalag); if (m.Bortalag === sourceTeam) opponents.add(m.Hemmalag); });
-            const validOpponents = TEAMS.filter(t => opponents.has(t)); const invalidOpponents = TEAMS.filter(t => !opponents.has(t) && t !== sourceTeam);
-            let html = '<option value="">-- Välj motståndare --</option>';
-            if (validOpponents.length > 0) { html += '<optgroup label="Tidigare motståndare">'; validOpponents.forEach(t => { html += `<option value="${t}">${t}</option>`; }); html += '</optgroup>'; }
-            if (invalidOpponents.length > 0) { html += '<optgroup label="Har ej mött" disabled>'; invalidOpponents.forEach(t => { html += `<option value="${t}">${t}</option>`; }); html += '</optgroup>'; }
-            targetSelect.innerHTML = html; targetSelect.value = validOpponents.includes(currentTargetValue) ? currentTargetValue : "";
-        }
+function updateOpponentDropdown(sourceId, targetId) {
+    const sourceTeam = document.getElementById(sourceId).value; 
+    const targetSelect = document.getElementById(targetId);
+    const currentTargetValue = targetSelect.value;
+    
+    // Sortera med svensk bokstavsordning
+    const sortedTeams = [...TEAMS].sort((a, b) => a.localeCompare(b, 'sv'));
+
+    if (!sourceTeam) {
+        let options = '<option value="">-- Välj ett lag --</option>'; 
+        sortedTeams.forEach(team => { options += `<option value="${team}">${team}</option>`; });
+        targetSelect.innerHTML = options; 
+        targetSelect.value = currentTargetValue; 
+        return;
+    }
+    
+    const opponents = new Set();
+    MATCH_DATA.forEach(m => { 
+        if (m.Hemmalag === sourceTeam) opponents.add(m.Bortalag); 
+        if (m.Bortalag === sourceTeam) opponents.add(m.Hemmalag); 
+    });
+    
+    // Filtrera och sortera de uppdelade listorna
+    const validOpponents = TEAMS.filter(t => opponents.has(t)).sort((a, b) => a.localeCompare(b, 'sv')); 
+    const invalidOpponents = TEAMS.filter(t => !opponents.has(t) && t !== sourceTeam).sort((a, b) => a.localeCompare(b, 'sv'));
+    
+    let html = '<option value="">-- Välj motståndare --</option>';
+    if (validOpponents.length > 0) { 
+        html += '<optgroup label="Tidigare motståndare">'; 
+        validOpponents.forEach(t => { html += `<option value="${t}">${t}</option>`; }); 
+        html += '</optgroup>'; 
+    }
+    if (invalidOpponents.length > 0) { 
+        html += '<optgroup label="Har ej mött" disabled>'; 
+        invalidOpponents.forEach(t => { html += `<option value="${t}">${t}</option>`; }); 
+        html += '</optgroup>'; 
+    }
+    
+    targetSelect.innerHTML = html; 
+    targetSelect.value = validOpponents.includes(currentTargetValue) ? currentTargetValue : "";
+}
 
         // --- H2H ---
         function calculateH2H() {
@@ -1739,7 +3902,18 @@ html_template = """
 
                 const homeBold = hm > bm ? 'font-bold text-blue-600' : (bm > hm ? 'text-rose-600' : 'text-slate-900');
                 const awayBold = bm > hm ? 'font-bold text-blue-600' : (hm > bm ? 'text-rose-600' : 'text-slate-900');
-                tableHTML += `<tr class="hover:bg-slate-50"><td class="px-4 py-2">${getSeasonName(match.Säs)}</td><td class="px-4 py-2 text-slate-500 text-xs">${displayDate}</td><td class="px-4 py-2 text-right ${homeBold}">${origH}</td><td class="px-4 py-2 text-center font-mono bg-slate-50 border-x border-slate-100 font-semibold">${hm} - ${bm}</td><td class="px-4 py-2 ${awayBold}">${origB}</td><td class="px-4 py-2 text-right text-slate-500">${match.Publik ? match.Publik.toLocaleString('sv-SE') : '-'}</td></tr>`;
+                // Fånga ID:t
+                let matchId = match.Match_ID || match.Matchnr;
+
+                // NYTT: Bytte ut <tr class="..."> mot en klickbar rad med cursor-pointer!
+                tableHTML += `<tr onclick="window.openMatchDetailsModal('${matchId}')" class="hover:bg-slate-100 cursor-pointer transition-colors border-b border-slate-100">
+                    <td class="px-4 py-2">${getSeasonName(match.Säs)}</td>
+                    <td class="px-4 py-2 text-slate-500 text-xs">${displayDate}</td>
+                    <td class="px-4 py-2 text-right ${homeBold}">${origH}</td>
+                    <td class="px-4 py-2 text-center font-mono bg-slate-50 border-x border-slate-100 font-semibold group-hover:bg-slate-100 transition-colors">${hm} - ${bm}</td>
+                    <td class="px-4 py-2 ${awayBold}">${origB}</td>
+                    <td class="px-4 py-2 text-right text-slate-500">${match.Publik ? match.Publik.toLocaleString('sv-SE') : '-'}</td>
+                </tr>`;
             });
             document.getElementById('h2h-table-body').innerHTML = tableHTML || '<tr><td colspan="6" class="text-center py-6 text-slate-500">Inga möten hittades.</td></tr>';
             
@@ -1786,11 +3960,21 @@ html_template = """
             if (forceDesc) { currentOverviewSort.col = col; currentOverviewSort.asc = false; }
             else if (currentOverviewSort.col === col) { currentOverviewSort.asc = !currentOverviewSort.asc; }
             else { currentOverviewSort.col = col; currentOverviewSort.asc = false; }
+            
             currentOverviewData.sort((a, b) => {
                 let valA = a[col], valB = b[col];
-                if (typeof valA === 'string') return currentOverviewSort.asc ? valA.localeCompare(valB) : valB.localeCompare(valA);
+                
+                // --- KORRIGERAT: Tvinga fram strikt svensk bokstavsordning för textkolumner (t.ex. Lagnamn) ---
+                if (typeof valA === 'string' || typeof valB === 'string') {
+                    let strA = String(valA || "");
+                    let strB = String(valB || "");
+                    return currentOverviewSort.asc ? strA.localeCompare(strB, 'sv') : strB.localeCompare(strA, 'sv');
+                }
+                
+                // Vanlig nummersortering för Mål, Vinster, etc.
                 return currentOverviewSort.asc ? valA - valB : valB - valA;
             });
+            
             let html = currentOverviewData.map(r => `<tr class="hover:bg-slate-50"><td class="px-4 py-2 font-medium">${r.team}</td><td class="px-4 py-2 text-center bg-slate-50 border-x border-slate-100">${r.played}</td><td class="px-4 py-2 text-center text-emerald-600 font-semibold">${r.w}</td><td class="px-4 py-2 text-center text-slate-500">${r.d}</td><td class="px-4 py-2 text-center text-rose-600">${r.l}</td><td class="px-4 py-2 text-center">${r.gf}</td><td class="px-4 py-2 text-center">${r.ga}</td><td class="px-4 py-2 text-center font-bold ${r.gd > 0 ? 'text-emerald-600' : r.gd < 0 ? 'text-rose-600' : ''}">${r.gd > 0 ? '+'+r.gd : r.gd}</td></tr>`).join('');
             document.getElementById('h2h-overview-body').innerHTML = html;
         }
@@ -1887,7 +4071,19 @@ html_template = """
                 let homeClass = `${homeColor} ${homeBold}`;
                 let awayClass = `${awayColor} ${awayBold}`;
 
-                tableHTML += `<tr class="hover:bg-slate-50"><td class="px-4 py-2">${getSeasonName(match.Säs)}</td><td class="px-4 py-2 text-slate-500">${match.Omgång || '-'}</td><td class="px-4 py-2 text-slate-500 text-xs">${displayDate}</td><td class="px-4 py-2 text-right ${homeClass}">${origH}</td><td class="px-4 py-2 text-center bg-slate-50 border-x border-slate-100"><span class="font-mono font-bold">${match.HM} - ${match.BM}</span></td><td class="px-4 py-2 ${awayClass}">${origB}</td><td class="px-4 py-2 text-right text-slate-500">${match.Publik !== "" ? match.Publik.toLocaleString('sv-SE') : '-'}</td></tr>`;
+                // Fånga ID:t
+                let matchId = match.Match_ID || match.Matchnr;
+
+                // NYTT: Bytte ut <tr class="..."> mot en klickbar rad med cursor-pointer!
+                tableHTML += `<tr onclick="window.openMatchDetailsModal('${matchId}')" class="hover:bg-slate-100 cursor-pointer transition-colors border-b border-slate-100 group">
+                    <td class="px-4 py-2">${getSeasonName(match.Säs)}</td>
+                    <td class="px-4 py-2 text-slate-500">${match.Omgång || '-'}</td>
+                    <td class="px-4 py-2 text-slate-500 text-xs">${displayDate}</td>
+                    <td class="px-4 py-2 text-right ${homeClass}">${origH}</td>
+                    <td class="px-4 py-2 text-center bg-slate-50 border-x border-slate-100 group-hover:bg-slate-100 transition-colors"><span class="font-mono font-bold">${match.HM} - ${match.BM}</span></td>
+                    <td class="px-4 py-2 ${awayClass}">${origB}</td>
+                    <td class="px-4 py-2 text-right text-slate-500">${match.Publik !== "" ? match.Publik.toLocaleString('sv-SE') : '-'}</td>
+                </tr>`;
             });
             
             document.getElementById('search-table-body').innerHTML = tableHTML || '<tr><td colspan="7" class="text-center py-6 text-slate-500">Inga matcher matchade sökningen.</td></tr>';
@@ -1907,6 +4103,37 @@ html_template = """
         function renderRecords() {
     const perspective = document.getElementById('records-perspective') ? document.getElementById('records-perspective').value : "ALL";
     const team = document.getElementById('records-team').value; 
+    const isProfile = team.startsWith("PROFILE_");
+
+    // Hjälpare: Kolla om ett lag uppfyller vald säsongsprofil i just denna match (Superettan)
+    const matchesProfile = (m, tName, profileKey) => {
+        if (!tName || typeof TEAM_MERITS === 'undefined') return false;
+        let info = (TEAM_MERITS[m.Säs] && TEAM_MERITS[m.Säs][tName]) ? TEAM_MERITS[m.Säs][tName] : {};
+        let meritLow = String(info.merit || '').toLowerCase();
+        let nyaLow = String(info.nya || '').toLowerCase();
+
+        if (profileKey === 'PROFILE_CHAMPS') {
+            return meritLow.includes('uppflyttad') || meritLow.includes('allsvenskan') || meritLow.includes('mästare') || meritLow.includes('seriesegr');
+        }
+        if (profileKey === 'PROFILE_DEFENDING') {
+            return !!info.regerande || nyaLow.includes('allsvenskan') || nyaLow.includes('nedflyttad');
+        }
+        if (profileKey === 'PROFILE_PROMOTED') {
+            return nyaLow.includes('nykomling') || nyaLow.includes('underifrån') || nyaLow.includes('ettan') || nyaLow.includes('div');
+        }
+        if (profileKey === 'PROFILE_RELEGATED') {
+            return meritLow.includes('nedflyttad') || meritLow.includes('degraderad') || meritLow.includes('uteslut');
+        }
+        return false;
+    };
+
+    const profileLabels = {
+        'PROFILE_CHAMPS': 'Till Allsvenskan',
+        'PROFILE_DEFENDING': 'Från Allsvenskan',
+        'PROFILE_PROMOTED': 'Nykomlingar (Underifrån)',
+        'PROFILE_RELEGATED': 'Nedflyttade'
+    };
+    const displayTeamName = isProfile ? (profileLabels[team] || team) : team;
 
     // NYTT: Läs av publikspärren (fallback till 10 om den saknas)
     const minAttFilter = document.getElementById('records-att-filter') ? parseInt(document.getElementById('records-att-filter').value) : 10;
@@ -1915,8 +4142,8 @@ html_template = """
     if (perspective === "HOME") pText = " (Hemma)";
     if (perspective === "AWAY") pText = " (Borta)";
     
-    document.getElementById('rec-title-wins').innerText = team ? `Största segrar för ${team}${pText}` : `Största segrarna totalt${pText}`;
-    document.getElementById('rec-title-losses').innerText = team ? `Största förluster för ${team}${pText}` : `Största förlusterna totalt${pText}`;
+    document.getElementById('rec-title-wins').innerText = displayTeamName ? `Största segrar för ${displayTeamName}${pText}` : `Största segrarna totalt${pText}`;
+    document.getElementById('rec-title-losses').innerText = displayTeamName ? `Största förluster för ${displayTeamName}${pText}` : `Största förlusterna totalt${pText}`;
     
     // --- Uppdatera rubrik och fotnot dynamiskt för lägsta publik ---
     let titleAttLow = document.getElementById('rec-title-att-low');
@@ -1925,25 +4152,32 @@ html_template = """
     let noteAttLow = document.getElementById('att-low-note');
     if (noteAttLow) noteAttLow.innerText = minAttFilter > 0 ? `* Matcher med ${minAttFilter} åskådare eller färre är exkluderade.` : '* Alla matcher visas (ingen spärr).';
     
-    // 1. GRUNDFILTER OCH MATEMATISKT SÄKRAD DATA (Löser 10+ mål-buggen 100%)
-    let filteredData = MATCH_DATA.filter(m => {
-        if (m.Annullerad) return false;
-        if (!team) return true; 
-        
-        let isHome = (m.Hemmalag === team || m.Hemmalag_Org === team);
-        let isAway = (m.Bortalag === team || m.Bortalag_Org === team);
-        
-        if (!isHome && !isAway) return false; 
-        if (perspective === "HOME" && !isHome) return false;
-        if (perspective === "AWAY" && !isAway) return false;
-        
-        return true;
-    }).map(m => {
+    // 1. GRUNDFILTER OCH MATEMATISKT SÄKRAD DATA (Nu med stöd för Säsongens profiler)
+    let filteredData = MATCH_DATA.map(m => {
+        if (!m || m.Annullerad) return null;
+
+        let isTargetHome = true;
+        let isTargetAway = true;
+
+        if (team) {
+            if (isProfile) {
+                isTargetHome = matchesProfile(m, m.Hemmalag, team);
+                isTargetAway = matchesProfile(m, m.Bortalag, team);
+            } else {
+                isTargetHome = (m.Hemmalag === team || m.Hemmalag_Org === team);
+                isTargetAway = (m.Bortalag === team || m.Bortalag_Org === team);
+            }
+
+            if (!isTargetHome && !isTargetAway) return null;
+            if (perspective === "HOME" && !isTargetHome) return null;
+            if (perspective === "AWAY" && !isTargetAway) return null;
+        }
+
         // Tvingande Base-10 heltal
         let hmNum = parseInt(m.HM, 10);
         let bmNum = parseInt(m.BM, 10);
-        
-        // Tilldela förberedd, matematisk data till objektet
+        if (isNaN(hmNum) || isNaN(bmNum)) return null;
+
         return {
             ...m,
             hmNum: hmNum,
@@ -1951,30 +4185,49 @@ html_template = """
             margin: Math.abs(hmNum - bmNum),
             totalGoals: hmNum + bmNum,
             isHomeWin: hmNum > bmNum,
-            isAwayWin: bmNum > hmNum
+            isAwayWin: bmNum > hmNum,
+            isTargetHome: isTargetHome,
+            isTargetAway: isTargetAway
         };
-    }).filter(m => !isNaN(m.hmNum) && !isNaN(m.bmNum)); // Silar bort ogiltiga resultat direkt
+    }).filter(m => m !== null);
 
     const buildRows = (matches, valueKeyFn, valueLabel = "") => {
         if (matches.length === 0) return `<tr><td colspan="5" class="py-4 text-center text-slate-500 italic">Inga rekord hittades.</td></tr>`;
         return matches.map(m => {
-            // Säkert bygge av halvtidsresultat (ignorerar dem om de saknas)
             let htText = (m.hasOwnProperty('HMF') && m.hasOwnProperty('BMF') && m.HMF !== "" && m.BMF !== "" && m.HMF !== undefined && m.BMF !== undefined) 
-                ? `(${m.HMF}-${m.BMF})` 
-                : '';
+                ? `(${m.HMF}-${m.BMF})` : '';
                 
             let origH = m.Hemmalag_Org || m.Hemmalag;
             let origB = m.Bortalag_Org || m.Bortalag;
-            let hClass = (team && m.Hemmalag === team) ? 'font-bold text-slate-900' : 'text-slate-700';
-            let aClass = (team && m.Bortalag === team) ? 'font-bold text-slate-900' : 'text-slate-700';
+            let hClass = (team && m.isTargetHome) ? 'font-bold text-slate-900' : 'text-slate-700';
+            let aClass = (team && m.isTargetAway) ? 'font-bold text-slate-900' : 'text-slate-700';
             
-            return `<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="py-2 px-2 text-xs text-slate-500 w-12 font-medium">${extractYear(m.Matchdatum, m.År)}</td><td class="py-2 px-2 text-right ${hClass} truncate max-w-[100px]" title="${origH}">${origH}</td><td class="py-2 px-2 text-center bg-slate-50/50 w-16"><span class="font-mono font-bold text-sm block">${m.HM}-${m.BM}</span><span class="text-[10px] text-slate-400 block -mt-1">${htText}</span></td><td class="py-2 px-2 ${aClass} truncate max-w-[100px]" title="${origB}">${origB}</td><td class="py-2 px-2 text-right font-semibold text-blue-600">${valueKeyFn(m)} ${valueLabel}</td></tr>`;
+            // --- Fånga match-ID och bygg klick-eventet för Modalen ---
+            let mId = String(m.Match_ID || m.match_id || m.MatchId || m.Matchnr || '').replace('.0', '').trim();
+            let clickAction = mId ? `onclick="if(typeof openMatchDetailsModal === 'function') openMatchDetailsModal('${mId}')"` : '';
+            let hoverClass = mId ? 'cursor-pointer hover:bg-indigo-50 transition-colors' : 'hover:bg-slate-50';
+            
+            return `
+            <tr ${clickAction} class="border-b border-slate-100 ${hoverClass}">
+                <td class="py-2 px-2 text-xs text-slate-500 w-12 font-medium">${extractYear(m.Matchdatum, m.År)}</td>
+                <td class="py-2 px-2 text-right ${hClass} truncate max-w-[100px]" title="${origH}">${origH}</td>
+                <td class="py-2 px-2 text-center bg-slate-50/50 w-16">
+                    <span class="font-mono font-bold text-sm block">${m.HM}-${m.BM}</span>
+                    <span class="text-[10px] text-slate-400 block -mt-1">${htText}</span>
+                </td>
+                <td class="py-2 px-2 ${aClass} truncate max-w-[100px]" title="${origB}">${origB}</td>
+                <td class="py-2 px-2 text-right font-semibold text-blue-600">${valueKeyFn(m)} ${valueLabel}</td>
+            </tr>`;
         }).join('');
     };
 
     // --- STÖRSTA SEGRARNA ---
     let winsData = team 
-        ? filteredData.filter(m => (m.Hemmalag === team && m.isHomeWin) || (m.Bortalag === team && m.isAwayWin)) 
+        ? filteredData.filter(m => {
+            if (perspective === "HOME") return m.isTargetHome && m.isHomeWin;
+            if (perspective === "AWAY") return m.isTargetAway && m.isAwayWin;
+            return (m.isTargetHome && m.isHomeWin) || (m.isTargetAway && m.isAwayWin);
+        }) 
         : filteredData.filter(m => {
             if (perspective === "HOME") return m.isHomeWin; 
             if (perspective === "AWAY") return m.isAwayWin; 
@@ -1990,7 +4243,11 @@ html_template = """
 
     // --- STÖRSTA FÖRLUSTERNA ---
     let lossesData = team 
-        ? filteredData.filter(m => (m.Hemmalag === team && m.isAwayWin) || (m.Bortalag === team && m.isHomeWin)) 
+        ? filteredData.filter(m => {
+            if (perspective === "HOME") return m.isTargetHome && m.isAwayWin;
+            if (perspective === "AWAY") return m.isTargetAway && m.isHomeWin;
+            return (m.isTargetHome && m.isAwayWin) || (m.isTargetAway && m.isHomeWin);
+        }) 
         : filteredData.filter(m => {
             if (perspective === "HOME") return m.isAwayWin; 
             if (perspective === "AWAY") return m.isHomeWin; 
@@ -2005,7 +4262,6 @@ html_template = """
     document.getElementById('rec-list-losses').innerHTML = buildRows(biggestLosses, m => `-${m.margin}`, 'mål');
 
     // --- MÅLRIKASTE MATCHERNA ---
-    // Sortera: 1. Flest mål totalt. 2. Störst målskillnad (tie-breaker)
     let mostGoals = [...filteredData].sort((a, b) => 
         b.totalGoals - a.totalGoals || b.margin - a.margin
     ).slice(0, 10);
@@ -2026,34 +4282,40 @@ html_template = """
             if (hmf < bmf && hm > bm) { overcome = bmf - hmf; isComeback = true; winningTeam = m.Hemmalag; } 
             else if (bmf < hmf && bm > hm) { overcome = hmf - bmf; isComeback = true; winningTeam = m.Bortalag; }
             
-            if (!isComeback || (team && winningTeam !== team)) return null; 
-            
-            if (!team) {
-                if (perspective === "HOME" && winningTeam !== m.Hemmalag) return null;
-                if (perspective === "AWAY" && winningTeam !== m.Bortalag) return null;
+            if (!isComeback) return null;
+
+            if (team) {
+                let winningIsTarget = (winningTeam === m.Hemmalag && m.isTargetHome) || (winningTeam === m.Bortalag && m.isTargetAway);
+                if (!winningIsTarget) return null;
             }
+            if (perspective === "HOME" && winningTeam !== m.Hemmalag) return null;
+            if (perspective === "AWAY" && winningTeam !== m.Bortalag) return null;
+
             return {...m, overcome};
         }).filter(m => m !== null);
         
         let topComebacks = comebacksData.sort((a, b) => b.overcome - a.overcome || (parseInt(b.HM) + parseInt(b.BM)) - (parseInt(a.HM) + parseInt(a.BM))).slice(0, 10);
         document.getElementById('rec-list-comebacks').innerHTML = buildRows(topComebacks, m => `${m.overcome}`, 'mål');
     } else {
-        if (comebackContainer) comebackContainer.classList.add('hidden'); // Döljer rutan för Superettan
+        if (comebackContainer) comebackContainer.classList.add('hidden');
     }
 
-    // --- PUBLIKSIFFROR (Nu kopplade till den nya rullistan minAttFilter) ---
+    // --- PUBLIKSIFFROR (Kopplade till rullistan minAttFilter) ---
     let validPublik = filteredData.filter(m => typeof m.Publik === 'number');
     
-    // HÖGSTA PUBLIKSIFFROR (Helt opåverkad av spärren - hämtar från all data)
     let highestAtt = [...validPublik].sort((a, b) => b.Publik - a.Publik).slice(0, 10);
     document.getElementById('rec-list-att-high').innerHTML = buildRows(highestAtt, m => m.Publik.toLocaleString('sv-SE'), '');
     
-    // LÄGSTA PUBLIKSIFFROR (Påverkas av spärren)
-    // NYTT: Använder minAttFilter istället för att hårdkoda > 10
-    // NYTT: Om filtret är satt till 0, kräv >= 0 (släpper igenom nollor). Annars använd > filtret.
     let lowestAtt = [...validPublik].filter(m => minAttFilter === 0 ? m.Publik >= 0 : m.Publik > minAttFilter).sort((a, b) => a.Publik - b.Publik).slice(0, 10);
     document.getElementById('rec-list-att-low').innerHTML = buildRows(lowestAtt, m => m.Publik.toLocaleString('sv-SE'), '');
 }
+
+        document.getElementById('toggle-comeback-type')?.addEventListener('change', function(e) {
+    document.getElementById('comeback-label-text').innerText = e.target.checked ? "Visar: Räddat Oavgjort" : "Visar: Vändning till Vinst";
+});
+document.getElementById('toggle-explosion-scope')?.addEventListener('change', function(e) {
+    document.getElementById('explosion-label-text').innerText = e.target.checked ? "Fokus: Båda lagen (Totalt)" : "Fokus: Ett specifikt lag";
+});
 
         // ==========================================
         // VÄXLING MELLAN LAG-, SPELAR- OCH DOMARREKORD
@@ -2062,8 +4324,8 @@ window.arenaPopulated = false; // Flagga för att säkerställa att vi bara bygg
 
 // Funktion för att växla mellan vyerna på Topplistor-sidan
 window.toggleRecordsView = function(view) {
-    // NYTT: Lade till 'arena' i arrayen
-    const views = ['match', 'players', 'gk', 'ref', 'arena']; 
+    // NYTT: Lade till 'arena' och 'events' i arrayen
+    const views = ['match', 'players', 'gk', 'ref', 'arena', 'events']; 
     
     // CSS-klasser (inklusive whitespace-nowrap för snyggare mobilvy)
     let activeCls = "px-4 py-2 bg-white text-slate-800 shadow-sm rounded-md font-bold text-sm transition-all whitespace-nowrap";
@@ -2092,6 +4354,9 @@ window.toggleRecordsView = function(view) {
         if (typeof renderPlayerToplists === 'function') renderPlayerToplists(); 
     } else if (view === 'ref') {
         if (typeof renderRefRecords === 'function') renderRefRecords();
+    } else if (view === 'events') {
+        // NYTT: Renderar vår nya Händelser-topplista när fliken öppnas!
+        if (typeof window.renderEventRecords === 'function') window.renderEventRecords();
     } else if (view === 'arena') {
         // NYTT: Hanterar Arenor (Fyller rullistan först om den är tom, ritar sedan tabellen)
         if (!window.arenaPopulated && typeof window.populateArenaDropdown === 'function') {
@@ -2143,7 +4408,7 @@ if (typeof window.formatPersonName !== 'function') {
 window.current_ref_view = 'matches';
 
 window.renderRefRecords = function() {
-// --- KODBLOCK FÖR 1X2-STATISTIK (Hemma, Borta, Kryss) ---
+    // --- KODBLOCK FÖR 1X2-STATISTIK (Hemma, Borta, Kryss) ---
     if (['home_ref', 'away_ref', 'draw_ref'].includes(window.current_ref_view)) {
         let refs = {};
 
@@ -2188,6 +4453,7 @@ window.renderRefRecords = function() {
                 let y1 = data.firstY, y2 = data.lastY;
                 
                 list.push({
+                    rawName: rawName, // NYTT FÖR MODAL
                     cleanName: cleanName,
                     matches: data.matches,
                     homePct: (data.home / data.matches) * 100,
@@ -2198,14 +4464,12 @@ window.renderRefRecords = function() {
             }
         }
 
-        // Dynamisk sortering beroende på vilken rullist-vy som är vald!
         if (window.current_ref_view === 'home_ref') list.sort((a, b) => b.homePct - a.homePct);
         else if (window.current_ref_view === 'away_ref') list.sort((a, b) => b.awayPct - a.awayPct);
         else if (window.current_ref_view === 'draw_ref') list.sort((a, b) => b.drawPct - a.drawPct);
         
         let topRefs = list.slice(0, 50);
 
-        // Bygg Table Head (Nu med integrerad informationsbanner för 30-matchers-kravet)
         document.getElementById('ref-record-thead').innerHTML = `
             <tr class="bg-slate-700 text-slate-300 border-b border-slate-600">
                 <th colspan="7" class="px-4 py-2 font-medium text-center text-xs normal-case tracking-wide">
@@ -2224,14 +4488,15 @@ window.renderRefRecords = function() {
         `;
 
         document.getElementById('ref-record-tbody').innerHTML = topRefs.map((item, index) => {
-            // Fetmarkera den procentkolumn som vi sorterar på
             let hClass = window.current_ref_view === 'home_ref' ? 'font-black bg-blue-50' : 'font-semibold';
             let dClass = window.current_ref_view === 'draw_ref' ? 'font-black bg-slate-100' : 'font-semibold';
             let aClass = window.current_ref_view === 'away_ref' ? 'font-black bg-red-50' : 'font-bold';
             
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            
             return `
-            <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                <td class="px-4 py-2 text-center font-bold text-slate-300">${index + 1}</td>
+            <tr onclick="window.openPersonModal('${safeName}', 'ref')" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+                <td class="px-4 py-2 text-center font-bold text-slate-300 group-hover:text-slate-500">${index + 1}</td>
                 <td class="px-4 py-2 font-bold text-slate-700 truncate max-w-[200px]" title="${item.cleanName}">${item.cleanName}</td>
                 <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.activeStr}</td>
                 <td class="px-4 py-2 text-center font-semibold text-slate-600">${item.matches}</td>
@@ -2244,8 +4509,8 @@ window.renderRefRecords = function() {
         
         return; 
     }
-    // --- SLUT PÅ 1X2-STATISTIK ---
-    // --- NYTT KODBLOCK FÖR "OFTAST DÖMT SAMMA LAG" ---
+
+    // --- KODBLOCK FÖR "OFTAST DÖMT SAMMA LAG" ---
     if (window.current_ref_view === 'ref_favorite_team') {
         let relations = {};
 
@@ -2293,6 +4558,7 @@ window.renderRefRecords = function() {
                 let activeStr = (y1 === 9999 || isNaN(y1)) ? "-" : (y1 === y2 ? y1 : `${y1} - ${y2}`);
 
                 list.push({
+                    rawName: rName, // NYTT FÖR MODAL
                     cleanName: cleanName,
                     team: tName,
                     count: rData.count,
@@ -2301,7 +4567,6 @@ window.renderRefRecords = function() {
             }
         }
 
-        // Sortera: Högst antal matcher med samma lag
         list.sort((a, b) => b.count - a.count);
         let topRelations = list.slice(0, 50);
 
@@ -2315,24 +4580,26 @@ window.renderRefRecords = function() {
             </tr>
         `;
 
-        document.getElementById('ref-record-tbody').innerHTML = topRelations.map((item, index) => `
-            <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                <td class="px-4 py-2 text-center font-bold text-slate-300">${index + 1}</td>
+        document.getElementById('ref-record-tbody').innerHTML = topRelations.map((item, index) => {
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            return `
+            <tr onclick="window.openPersonModal('${safeName}', 'ref')" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+                <td class="px-4 py-2 text-center font-bold text-slate-300 group-hover:text-slate-500">${index + 1}</td>
                 <td class="px-4 py-2 font-bold text-slate-700 truncate max-w-[200px]" title="${item.cleanName}">${item.cleanName}</td>
                 <td class="px-4 py-2 font-bold text-slate-600">${item.team}</td>
                 <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.activeStr}</td>
                 <td class="px-4 py-2 text-right font-black text-blue-600 text-lg">${item.count}</td>
             </tr>
-        `).join('');
+            `;
+        }).join('');
         
         return; 
     }
-    // --- SLUT PÅ KODBLOCK ---
-// --- NYTT KODBLOCK FÖR KARRIÄRLÄNGD (DOMARE) ---
+
+    // --- KODBLOCK FÖR KARRIÄRLÄNGD (DOMARE) ---
     if (window.current_ref_view === 'longest_career') {
         let refs = {};
         
-        // Gå igenom datan och logga datum
         MATCH_DATA.forEach(m => {
             if (m.Annullerad || !m.Matchdatum) return;
             let mDate = new Date(m.Matchdatum);
@@ -2346,7 +4613,6 @@ window.renderRefRecords = function() {
                 if (mDate > refs[rawName].last) refs[rawName].last = mDate;
             };
 
-            // Fånga domaren från JSON-datan
             if (m.Domare) logCareer(m.Domare);
         });
 
@@ -2355,22 +4621,18 @@ window.renderRefRecords = function() {
             let data = refs[rawName];
             let diffDays = Math.floor((data.last - data.first) / (1000 * 60 * 60 * 24));
             
-            // Filtrera: Minst 2 matcher och minst 1 år
             if (data.matches > 1 && diffDays > 365) {
                 let years = Math.floor(diffDays / 365.25);
                 let days = Math.floor(diffDays % 365.25);
                 let cleanName = typeof window.formatPersonName === 'function' ? window.formatPersonName(rawName) : rawName;
                 
-                // data.matches skickas med in i listan
-                list.push({ cleanName, years, days, diffDays, first: data.first.getFullYear(), last: data.last.getFullYear(), matches: data.matches });
+                list.push({ rawName, cleanName, years, days, diffDays, first: data.first.getFullYear(), last: data.last.getFullYear(), matches: data.matches });
             }
         }
         
-        // Sortera på längst tid (högst antal diffDays)
         list.sort((a, b) => b.diffDays - a.diffDays);
-        let topRefs = list.slice(0, 50); // Justera antalet som visas här
+        let topRefs = list.slice(0, 50);
 
-        // Bygg Table Head (Inkluderar kolumnen "Matcher")
         document.getElementById('ref-record-thead').innerHTML = `
             <tr>
                 <th class="px-4 py-3 font-semibold w-12 text-center text-slate-400">#</th>
@@ -2381,33 +4643,31 @@ window.renderRefRecords = function() {
             </tr>
         `;
 
-        // Bygg Table Body
-        document.getElementById('ref-record-tbody').innerHTML = topRefs.map((item, index) => `
-            <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                <td class="px-4 py-2 text-center font-bold text-slate-300">${index + 1}</td>
+        document.getElementById('ref-record-tbody').innerHTML = topRefs.map((item, index) => {
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            return `
+            <tr onclick="window.openPersonModal('${safeName}', 'ref')" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+                <td class="px-4 py-2 text-center font-bold text-slate-300 group-hover:text-slate-500">${index + 1}</td>
                 <td class="px-4 py-2 font-bold text-slate-700 truncate max-w-[200px]" title="${item.cleanName}">${item.cleanName}</td>
                 <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.first} - ${item.last}</td>
                 <td class="px-4 py-2 text-center font-semibold text-slate-600">${item.matches}</td>
                 <td class="px-4 py-2 text-right font-semibold text-blue-600">${item.years} år, ${item.days} dgr</td>
             </tr>
-        `).join('');
+            `;
+        }).join('');
         
-        return; // Stoppar koden så att den inte kör de andra vyerna
+        return;
     }
-    // --- SLUT PÅ NYTT KODBLOCK ---
 
+    // --- STANDARD DOMAR-VYER (Matcher, Åldrar, Livslängd) ---
     if (typeof MATCH_DATA === 'undefined') return;
     let view = window.current_ref_view;
     let list = [];
 
-    // 1. Samla in Domardata med "Dörrvakten"
     let refData = {};
     MATCH_DATA.forEach(bm => {
         if (!bm) return;
-        
-        // --- DÖRRVAKT: Mjuk radering av annullerade matcher ---
-        if (bm.Annullerad || String(bm.NOT || bm.Not || bm.Notering || "").toLowerCase().includes("annuller")) return; 
-        // ------------------------------------------------------
+        if (bm.Annullerad || String(bm.NOT || bm.Not || "").toLowerCase().includes("annuller")) return; 
 
         let mDate = bm.Datum ? String(bm.Datum).trim() : (String(bm.År || bm.Säsong || '').substring(0,4) + "-06-15");
         let hm = parseInt(bm.HM); let b_m = parseInt(bm.BM);
@@ -2418,18 +4678,20 @@ window.renderRefRecords = function() {
         if (typeof NAME_ALIASES !== 'undefined' && NAME_ALIASES[name]) name = NAME_ALIASES[name];
         if (!name || name.toLowerCase() === "okänd") return;
 
-        if (!refData[name]) refData[name] = { matches: 0, goals: 0, orter: new Set(), firstD: mDate, lastD: mDate, firstM: "", lastM: "" };
+        // FÅNGA MATCH-ID (NYTT FÖR MODAL)
+        let currentMatchId = bm.Match_ID || bm.Matchnr;
+
+        if (!refData[name]) refData[name] = { matches: 0, goals: 0, orter: new Set(), firstD: mDate, lastD: mDate, firstM: "", lastM: "", firstId: null, lastId: null };
         let st = refData[name];
 
-        if (mDate < st.firstD || st.firstM === "") { st.firstD = mDate; st.firstM = matchStr; }
-        if (mDate > st.lastD || st.lastM === "") { st.lastD = mDate; st.lastM = matchStr; }
+        if (mDate < st.firstD || st.firstM === "") { st.firstD = mDate; st.firstM = matchStr; st.firstId = currentMatchId; }
+        if (mDate > st.lastD || st.lastM === "") { st.lastD = mDate; st.lastM = matchStr; st.lastId = currentMatchId; }
         
         st.matches++;
         st.goals += (hm + b_m);
         if (bm.Domarort) st.orter.add(String(bm.Domarort).trim());
     });
 
-    // 2. Beräkna År/Dagar
     for (let ref in refData) {
         let st = refData[ref];
         let info = (typeof REF_INFO !== 'undefined' && REF_INFO[ref]) ? REF_INFO[ref] : {};
@@ -2447,38 +4709,47 @@ window.renderRefRecords = function() {
         let activeStr = (y1 === y2) ? y1 : `${y1}-${y2}`;
 
         list.push({
+            rawName: ref, // NYTT FÖR MODAL
             name: typeof window.formatPersonName === 'function' ? window.formatPersonName(ref) : ref,
             matches: st.matches, goals: st.goals,
             orter: Array.from(st.orter).join(', '),
             firstD: st.firstD, lastD: st.lastD, firstM: st.firstM, lastM: st.lastM,
+            firstId: st.firstId, lastId: st.lastId, // NYTT FÖR MODAL
             fodd: fodd, dod: dod,
             debutAge: dAge, lastAge: lAge, lifeAge: lifeAge, activeStr: activeStr
         });
     }
 
-    // 3. Rita ut tabellen
     let th = "", tb = "";
     if (view === 'matches' || view === 'goals') {
         let isG = view === 'goals';
         list.sort((a, b) => isG ? b.goals - a.goals : b.matches - a.matches);
         
         if (isG) {
-            th = `<tr><th class="px-4 py-2 w-12">#</th><th class="px-4 py-2">Domare & Ort</th><th class="px-4 py-2 text-center">Aktiv</th><th class="px-4 py-2 text-center text-slate-600">Matcher</th><th class="px-4 py-2 text-right">Totalt antal mål</th><th class="px-4 py-2 text-right">Snitt / Match</th></tr>`;
+            th = `<tr><th class="px-4 py-2 w-12 text-center">#</th><th class="px-4 py-2">Domare & Ort</th><th class="px-4 py-2 text-center">Aktiv</th><th class="px-4 py-2 text-center text-slate-600">Matcher</th><th class="px-4 py-2 text-right">Totalt antal mål</th><th class="px-4 py-2 text-right">Snitt / Match</th></tr>`;
         } else {
-            th = `<tr><th class="px-4 py-2 w-12">#</th><th class="px-4 py-2">Domare & Ort</th><th class="px-4 py-2 text-center">Aktiv</th><th class="px-4 py-2 text-right">Matcher</th></tr>`;
+            // NYTT: Specifik banner för "Flest matcher" (Domare)
+            th = `
+            <tr><th colspan="4" class="px-4 py-3 text-xs text-slate-700 font-medium bg-amber-50 border-b border-amber-200 whitespace-normal leading-relaxed">
+            <span class="font-bold text-amber-700">Not:</span> Avser domare vid matchstart. Domare som har ersatt ordinarie domare under matchens gång redovisas inte i listan över antalet matcher.
+            </th></tr>
+            <tr><th class="px-4 py-2 w-12 text-center">#</th><th class="px-4 py-2">Domare & Ort</th><th class="px-4 py-2 text-center">Aktiv</th><th class="px-4 py-2 text-right">Matcher</th></tr>`;
         }
         
         list.slice(0, 50).forEach((item, i) => { 
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;"); // NYTT
+            let trStart = `<tr onclick="window.openPersonModal('${safeName}', 'ref')" class="border-b border-slate-100 hover:bg-slate-100 transition-colors cursor-pointer group">`;
+            
             if (isG) {
                 let snitt = (item.goals / item.matches).toFixed(2).replace('.', ',');
-                tb += `<tr><td class="px-4 py-3 text-slate-400 font-bold align-top">${i+1}</td>
+                tb += `${trStart}<td class="px-4 py-3 text-slate-400 font-bold align-top group-hover:text-slate-500 text-center">${i+1}</td>
                 <td class="px-4 py-3 align-top"><div class="font-bold text-slate-800">${item.name}</div><div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider mt-0.5">${item.orter}</div></td>
                 <td class="px-4 py-3 text-center text-slate-500 font-medium align-top">${item.activeStr}</td>
                 <td class="px-4 py-3 text-center font-bold text-slate-600 align-top">${item.matches}</td>
                 <td class="px-4 py-3 text-right font-black text-slate-700 align-top">${item.goals}</td>
                 <td class="px-4 py-3 text-right font-bold text-slate-500 align-top">${snitt}</td></tr>`; 
             } else {
-                tb += `<tr><td class="px-4 py-3 text-slate-400 font-bold align-top">${i+1}</td>
+                tb += `${trStart}<td class="px-4 py-3 text-slate-400 font-bold align-top group-hover:text-slate-500 text-center">${i+1}</td>
                 <td class="px-4 py-3 align-top"><div class="font-bold text-slate-800">${item.name}</div><div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider mt-0.5">${item.orter}</div></td>
                 <td class="px-4 py-3 text-center text-slate-500 font-medium align-top">${item.activeStr}</td>
                 <td class="px-4 py-3 text-right font-black text-slate-700 align-top">${item.matches}</td></tr>`; 
@@ -2488,6 +4759,7 @@ window.renderRefRecords = function() {
     } else if (view === 'youngest' || view === 'oldest' || view === 'oldest_debut') {
         let isYoung = view === 'youngest';
         let isOldestDebut = view === 'oldest_debut';
+        let isDebut = (isYoung || isOldestDebut);
         
         list = list.filter(x => (isYoung || isOldestDebut) ? x.debutAge : x.lastAge).sort((a, b) => {
             if (isYoung) return a.debutAge.value - b.debutAge.value;
@@ -2495,23 +4767,32 @@ window.renderRefRecords = function() {
             return b.lastAge.value - a.lastAge.value;
         });
 
-        th = `<tr><th class="px-4 py-2 w-12">#</th><th class="px-4 py-2">Domare</th><th class="px-4 py-2">Matchfakta</th><th class="px-4 py-2 text-right">Ålder</th></tr>`;
+        th = `<tr><th class="px-4 py-2 w-12 text-center">#</th><th class="px-4 py-2">Domare</th><th class="px-4 py-2">Matchfakta</th><th class="px-4 py-2 text-right">Ålder</th></tr>`;
         list.slice(0, 50).forEach((item, i) => { 
             let ageObj = (isYoung || isOldestDebut) ? item.debutAge : item.lastAge;
             let mStr = (isYoung || isOldestDebut) ? item.firstM : item.lastM;
             let mDate = (isYoung || isOldestDebut) ? item.firstD : item.lastD;
-            tb += `<tr><td class="px-4 py-3 text-slate-400 font-bold align-top">${i+1}</td>
+            let targetId = isDebut ? item.firstId : item.lastId;
+
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            let recordTitle = isYoung ? 'Yngsta debutant' : (isOldestDebut ? 'Äldsta debutant' : 'Äldsta dömda match');
+            let textColor = isYoung ? 'text-amber-600' : 'text-purple-600';
+            
+            tb += `<tr onclick="window.openAgeMatchModal('${targetId}', '${safeName}', '${ageObj.text}', '${recordTitle}', 'ref')" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+            <td class="px-4 py-3 text-slate-400 font-bold align-top group-hover:text-slate-600 text-center">${i+1}</td>
             <td class="px-4 py-3 align-top"><div class="font-bold text-slate-800">${item.name}</div><div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider mt-0.5">${item.activeStr}</div></td>
             <td class="px-4 py-3 align-top"><div class="text-xs font-semibold text-slate-700 whitespace-normal min-w-[200px]">${mStr}</div><div class="text-[10px] text-slate-500">${mDate}</div></td>
-            <td class="px-4 py-3 text-right font-black ${isYoung ? 'text-amber-600' : 'text-purple-600'} align-top">${ageObj.text}</td></tr>`; 
+            <td class="px-4 py-3 text-right font-black ${textColor} align-top">${ageObj.text}</td></tr>`; 
         });
 
     } else if (view === 'longest_life' || view === 'shortest_life') {
         let isLong = view === 'longest_life';
         list = list.filter(x => x.lifeAge !== null).sort((a, b) => isLong ? b.lifeAge.value - a.lifeAge.value : a.lifeAge.value - b.lifeAge.value);
-        th = `<tr><th class="px-4 py-2 w-12">#</th><th class="px-4 py-2">Domare</th><th class="px-4 py-2 text-center">Född - Död</th><th class="px-4 py-2 text-right">Livslängd</th></tr>`;
+        th = `<tr><th class="px-4 py-2 w-12 text-center">#</th><th class="px-4 py-2">Domare</th><th class="px-4 py-2 text-center">Född - Död</th><th class="px-4 py-2 text-right">Livslängd</th></tr>`;
         list.slice(0, 50).forEach((item, i) => {
-            tb += `<tr><td class="px-4 py-3 text-slate-400 font-bold align-top">${i+1}</td>
+            let safeName = String(item.rawName).replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            tb += `<tr onclick="window.openPersonModal('${safeName}', 'ref')" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+            <td class="px-4 py-3 text-slate-400 font-bold align-top group-hover:text-slate-500 text-center">${i+1}</td>
             <td class="px-4 py-3 align-top"><div class="font-bold text-slate-800">${item.name}</div><div class="text-[11px] text-slate-500 font-semibold uppercase tracking-wider mt-0.5">${item.activeStr}</div></td>
             <td class="px-4 py-3 text-center text-slate-500 font-medium align-top">${item.fodd}<br><span class="text-xs">till</span> ${item.dod}</td>
             <td class="px-4 py-3 text-right font-black ${isLong ? 'text-slate-800' : 'text-slate-500'} align-top">${item.lifeAge.text}</td></tr>`;
@@ -2651,36 +4932,71 @@ function renderPlayerToplists() {
     document.getElementById('rec-top-players-premiere').innerHTML = buildToplistHTML(psPlayers, 15);
 
     // --- 4. RITA KRONOLOGISKA LISTOR ---
+    window._chronoSeasonRefs = [];
+
     let sortChrono = (a, b) => {
         let yA = parseInt(a.season.substring(0, 4)) || 0;
         let yB = parseInt(b.season.substring(0, 4)) || 0;
         return yB - yA;
     };
 
+    const formatTeamLabel = (club, season) => {
+        if (typeof window.getContextualTeamName === 'function') {
+            return window.getContextualTeamName(club, season);
+        }
+        return club ? `<span class="text-xs text-slate-500">(${club})</span>` : '';
+    };
+
+    // Kronologisk: Skyttekungar
     chronoTS.sort(sortChrono);
     let chronoTSHtml = "";
     chronoTS.forEach(row => {
         row.winners.forEach((w, i) => {
             let sLabel = i === 0 ? `<span class="font-bold text-slate-700">${row.season}</span>` : `<span class="text-transparent">---</span>`;
+            let displayName = String(w.Namn || '').replace(/\\s*\\(\\d{4}\\)/g, '').trim();
+            let teamLabel = formatTeamLabel(w.Klubb, row.season);
+
+            const refIdx = window._chronoSeasonRefs.length;
+            window._chronoSeasonRefs.push({ rawName: w.Namn, season: row.season, club: w.Klubb || '' });
+
             chronoTSHtml += `<tr class="hover:bg-amber-50">
                 <td class="px-4 py-2 w-20">${sLabel}</td>
-                <td class="px-4 py-2"><span class="font-bold text-amber-700">${w.Namn}</span> <span class="text-xs text-slate-500">(${w.Klubb})</span></td>
-                <td class="px-4 py-2 text-right font-black text-amber-600">${w.Mål}</td>
+                <td class="px-4 py-2">
+                    <span onclick="window.openChronoSeasonRef(${refIdx})"
+                          class="font-bold text-amber-700 hover:text-amber-900 hover:underline cursor-pointer transition-colors"
+                          title="Klicka för att se spelarens målmatcher under ${row.season}">${displayName}</span> ${teamLabel}
+                </td>
+                <td class="px-4 py-2 text-right font-black text-amber-600 cursor-pointer hover:underline"
+                    onclick="window.openChronoSeasonRef(${refIdx})"
+                    title="Visa målmatcher ${row.season}">${w.Mål}</td>
             </tr>`;
         });
     });
     document.getElementById('rec-chrono-scorers').innerHTML = chronoTSHtml || `<tr><td colspan="3" class="px-4 py-2 text-slate-400 italic">Saknar data</td></tr>`;
 
+    // Kronologisk: Snabbaste målet
     chronoDN.sort(sortChrono);
     let chronoDNHtml = "";
     chronoDN.forEach(row => {
         row.winners.forEach((w, i) => {
             let sLabel = i === 0 ? `<span class="font-bold text-slate-700">${row.season}</span>` : `<span class="text-transparent">---</span>`;
             let minText = w.rawMin || "?";
+            let displayName = String(w.skytt || '').replace(/\\s*\\(\\d{4}\\)/g, '').trim();
+            let teamLabel = formatTeamLabel(w.lag, row.season);
+
+            const refIdx = window._chronoSeasonRefs.length;
+            window._chronoSeasonRefs.push({ rawName: w.skytt, season: row.season, club: w.lag || '' });
+
             chronoDNHtml += `<tr class="hover:bg-blue-50">
                 <td class="px-4 py-2 w-20">${sLabel}</td>
-                <td class="px-4 py-2"><span class="font-bold text-blue-700">${w.skytt}</span> <span class="text-xs text-slate-500">(${w.lag})</span></td>
-                <td class="px-4 py-2 text-right font-black text-blue-600">${minText}</td>
+                <td class="px-4 py-2">
+                    <span onclick="window.openChronoSeasonRef(${refIdx})"
+                          class="font-bold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer transition-colors"
+                          title="Klicka för att se spelarens målmatcher under ${row.season}">${displayName}</span> ${teamLabel}
+                </td>
+                <td class="px-4 py-2 text-right font-black text-blue-600 cursor-pointer hover:underline"
+                    onclick="window.openChronoSeasonRef(${refIdx})"
+                    title="Visa målmatcher ${row.season}">${minText}</td>
             </tr>`;
         });
     });
@@ -2824,7 +5140,7 @@ function renderPlayerToplists() {
 
     const renderCard = (title, dataObj, key, color) => {
         const teamLabel = showTeamLabel ? `<div class="text-[11px] font-bold text-slate-800 mt-1 truncate px-2" title="${dataObj.team}">${dataObj.team}</div>` : "";
-        return `<div onclick="openStreakModal('${key}', '${title}', '${dataObj.team}')" class="bg-white p-4 rounded-lg border border-slate-200 shadow-sm text-center cursor-pointer hover:shadow-md hover:border-slate-300 transition-all group relative overflow-hidden flex flex-col justify-center"><div class="absolute inset-0 bg-${color.split('-')[1]}-50 opacity-0 group-hover:opacity-100 transition-opacity z-0"></div><div class="relative z-10"><div class="text-xs font-semibold uppercase tracking-wider mb-1 text-slate-500 group-hover:text-slate-800 transition-colors">${title}</div><div class="text-4xl font-black ${color}">${dataObj.len}</div>${teamLabel}<div class="text-[10px] text-slate-400 mt-1 uppercase flex items-center justify-center gap-1 group-hover:text-slate-600 transition-colors">Klicka för lista</div></div></div>`;
+        return `<div onclick="openTeamStreakModal('${key}', '${title}', '${dataObj.team.replace(/'/g, "\\'")}')" class="bg-white p-4 rounded-lg border border-slate-200 shadow-sm text-center cursor-pointer hover:shadow-md hover:border-slate-300 transition-all group relative overflow-hidden flex flex-col justify-center"><div class="absolute inset-0 bg-${color.split('-')[1]}-50 opacity-0 group-hover:opacity-100 transition-opacity z-0"></div><div class="relative z-10"><div class="text-xs font-semibold uppercase tracking-wider mb-1 text-slate-500 group-hover:text-slate-800 transition-colors">${title}</div><div class="text-4xl font-black ${color}">${dataObj.len}</div>${teamLabel}<div class="text-[10px] text-slate-400 mt-1 uppercase flex items-center justify-center gap-1 group-hover:text-slate-600 transition-colors">Klicka för lista</div></div></div>`;
     };
 
     document.getElementById('streaks-results').innerHTML = `
@@ -2914,22 +5230,46 @@ function renderPlayerToplists() {
                 let hClass = m.Hemmalag === streakObj.team ? 'font-bold text-slate-900' : ''; 
                 let aClass = m.Bortalag === streakObj.team ? 'font-bold text-slate-900' : '';
                 let displayDate = formatDate(m.Matchdatum, m.År);
-                html += `<tr class="border-b hover:bg-slate-50 transition-colors"><td class="p-3 text-slate-600">${getSeasonName(m.Säs)}</td><td class="p-3 text-slate-500 text-xs">${m.Omgång || '-'}</td><td class="p-3 text-slate-500 text-xs">${displayDate}</td><td class="p-3 text-right ${hClass}">${origH}</td><td class="p-3 text-center font-mono font-bold bg-slate-50 border-x border-slate-100">${m.HM} - ${m.BM}</td><td class="p-3 ${aClass}">${origB}</td></tr>`;
+                let mId = m.Match_ID || m.Matchnr || '';
+                let clickAttr = mId ? `onclick="closeStreakModal(); openMatchDetailsModal('${mId}')"` : '';
+
+                html += `
+                    <tr ${clickAttr} class="border-b hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att se matchfakta">
+                        <td class="p-3 text-slate-600">${getSeasonName(m.Säs)}</td>
+                        <td class="p-3 text-slate-500 text-xs">${m.Omgång || '-'}</td>
+                        <td class="p-3 text-slate-500 text-xs">${displayDate}</td>
+                        <td class="p-3 text-right ${hClass}">${origH}</td>
+                        <td class="p-3 text-center font-mono font-bold bg-slate-50 border-x border-slate-100 text-blue-700">${m.HM} - ${m.BM}</td>
+                        <td class="p-3 ${aClass}">${origB}</td>
+                    </tr>`;
             });
             document.getElementById('modal-tbody').innerHTML = html;
             document.getElementById('streak-modal').classList.remove('hidden');
         }
 
-        function openStreakModal(type, title, holderTeam) {
-            const matches = currentStreakMatches[type];
+        function openTeamStreakModal(type, title, holderTeam) {
+            const matches = currentStreakMatches[type] || [];
             document.getElementById('modal-title').innerText = `${title}: ${holderTeam} (${matches.length} matcher i rad)`;
             let html = '';
             matches.forEach(m => {
+                if (m.Annullerad) return;
                 let origH = m.Hemmalag_Org || m.Hemmalag;
                 let origB = m.Bortalag_Org || m.Bortalag;
-                let hClass = m.Hemmalag === holderTeam ? 'font-bold text-slate-900' : ''; let aClass = m.Bortalag === holderTeam ? 'font-bold text-slate-900' : '';
+                let hClass = m.Hemmalag === holderTeam ? 'font-bold text-slate-900' : '';
+                let aClass = m.Bortalag === holderTeam ? 'font-bold text-slate-900' : '';
                 let displayDate = formatDate(m.Matchdatum, m.År);
-                html += `<tr class="border-b hover:bg-slate-50 transition-colors"><td class="p-3 text-slate-600">${getSeasonName(m.Säs)}</td><td class="p-3 text-slate-500 text-xs">${m.Omgång || '-'}</td><td class="p-3 text-slate-500 text-xs">${displayDate}</td><td class="p-3 text-right ${hClass}">${origH}</td><td class="p-3 text-center font-mono font-bold bg-slate-50 border-x border-slate-100">${m.HM} - ${m.BM}</td><td class="p-3 ${aClass}">${origB}</td></tr>`;
+                let mId = m.Match_ID || m.Matchnr || '';
+                let clickAttr = mId ? `onclick="closeStreakModal(); openMatchDetailsModal('${mId}')"` : '';
+
+                html += `
+                    <tr ${clickAttr} class="border-b hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att se matchfakta">
+                        <td class="p-3 text-slate-600">${getSeasonName(m.Säs)}</td>
+                        <td class="p-3 text-slate-500 text-xs">${m.Omgång || '-'}</td>
+                        <td class="p-3 text-slate-500 text-xs">${displayDate}</td>
+                        <td class="p-3 text-right ${hClass}">${origH}</td>
+                        <td class="p-3 text-center font-mono font-bold bg-slate-50 border-x border-slate-100 text-blue-700">${m.HM} - ${m.BM}</td>
+                        <td class="p-3 ${aClass}">${origB}</td>
+                    </tr>`;
             });
             document.getElementById('modal-tbody').innerHTML = html || '<tr><td colspan="6" class="p-6 text-center text-slate-500">Inga matcher att visa.</td></tr>';
             document.getElementById('streak-modal').classList.remove('hidden');
@@ -3064,7 +5404,21 @@ function renderPlayerToplists() {
                 let gdCell = r.gd > 0 ? '+'+r.gd : r.gd;
                 let gdColor = r.gd > 0 ? 'text-emerald-600' : (r.gd < 0 ? 'text-rose-600' : '');
                 
-                return `<tr class="hover:bg-slate-50"><td class="px-4 py-2 font-bold text-slate-500">${i+1}</td><td class="px-4 py-2 font-medium"><div class="flex items-center">${origTeamName}${badges}</div></td><td class="px-4 py-2 text-center bg-slate-50">${r.pld}</td><td class="px-4 py-2 text-center text-emerald-600">${r.w}</td><td class="px-4 py-2 text-center text-slate-500">${r.d}</td><td class="px-4 py-2 text-center text-rose-600">${r.l}</td><td class="px-4 py-2 text-center">${r.gf} - ${r.ga}</td><td class="px-4 py-2 text-center font-bold ${gdColor}">${gdCell}</td><td class="px-4 py-2 text-center font-black bg-blue-50/50">${r.pts}</td></tr>`;
+                // NYTT: Bygg en säker länk för laget!
+                let safeTeam = String(r.team).replace(/'/g, "\\'");
+                
+                // Bara klickbar i Dynamisk Serietabell (Kolla om titeln EJ är Maratontabell)
+                let tableTitleElement = document.getElementById('table-title');
+                let isMaraton = tableTitleElement ? tableTitleElement.innerText.includes('Maraton') : false;
+
+                // Om det är maratontabellen, rita bara ut texten. Annars, rita ut en klickbar länk till Modalen!
+                // FIX: Tog bort seasonYear från title-texten så det inte kraschar!
+                let teamHtml = isMaraton 
+                    ? `<span class="text-slate-800">${origTeamName}</span>`
+                    : `<span class="text-slate-800 hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="Klicka för att se spelschema" onclick="window.openTeamSeasonModal('${safeTeam}', '${season}')">${origTeamName}</span>`;
+                
+                // Ersatte ${origTeamName} med ${teamHtml} i utskriften!
+                return `<tr class="hover:bg-slate-50"><td class="px-4 py-2 font-bold text-slate-500">${i+1}</td><td class="px-4 py-2 font-medium"><div class="flex items-center">${teamHtml}${badges}</div></td><td class="px-4 py-2 text-center bg-slate-50">${r.pld}</td><td class="px-4 py-2 text-center text-emerald-600">${r.w}</td><td class="px-4 py-2 text-center text-slate-500">${r.d}</td><td class="px-4 py-2 text-center text-rose-600">${r.l}</td><td class="px-4 py-2 text-center">${r.gf} - ${r.ga}</td><td class="px-4 py-2 text-center font-bold ${gdColor}">${gdCell}</td><td class="px-4 py-2 text-center font-black bg-blue-50/50">${r.pts}</td></tr>`;
             }).join('');
 
             document.getElementById('league-table-body').innerHTML = html || '<tr><td colspan="9" class="text-center py-6 text-slate-500">Inga matcher hittades.</td></tr>';
@@ -3155,6 +5509,363 @@ function renderPlayerToplists() {
                 }
             }
         }
+
+        // ==========================================
+        // 🏟️ INBÖRDES MINI-LIGOR (Topp 4, Botten 4 & Regioner)
+        // ==========================================
+const MINI_LEAGUE_REGIONS = {
+    "REG_STHLM": {
+        label: "Stockholmslag",
+        teams: ["AIK", "Djurgårdens IF", "Hammarby IF", "IF Brommapojkarna", "Westermalms IF", "Reymersholms IK", "Hagalunds IS", "Råsunda IS", "Väsby United", "Syrianska FC", "Assyriska FF", "AFC United", "IK Frej Täby", "Ik Frej", "Sollentuna FK", "Vasalunds IF", "Nordic United FC"]
+    },
+    "REG_GBG": {
+        label: "Göteborgslag",
+        teams: ["IFK Göteborg", "GAIS", "Örgryte IS", "BK Häcken", "Västra Frölunda IF", "Gårda BK", "Redbergslids IK", "Utsiktens BK", "Qviding FIF", "Gunnilse IS"]
+    },
+    "REG_SKANE": {
+        label: "Skånelag",
+        teams: ["Malmö FF", "Helsingborgs IF", "Landskrona BoIS", "Trelleborgs FF", "IFK Malmö", "Råå IF", "Ängelholms FF", "IFK Hässleholm", "Kristianstads FF", "Högaborgs BK", "Bunkeflo IF", "IF Limhamn Bunkeflo"]
+    },
+    "REG_OSTERGOTLAND": {
+        label: "Östergötalag",
+        teams: ["IFK Norrköping", "Åtvidabergs FF", "IK Sleipner", "IF Sylvia", "Derby", "BK Derby", "Motala AIF", "Linköpings FF"]
+    },
+    "REG_SMALAND": {
+        label: "Smålandslag",
+        teams: ["Kalmar FF", "Östers IF", "IFK Värnamo", "Jönköpings Södra IF", "Husqvarna FF", "Ljungby IF", "Myresjö IF", "Kalmar AIK"]
+    },
+    "REG_HALLAND": {
+            label: "Hallandslag",
+            teams: ["Halmstads BK", "IS Halmia", "Falkenbergs FF", "Varbergs BoIS"]
+    },
+    "REG_MALARDALEN": {
+                    label: "Mälardalslag",
+                    teams: ["Västerås IK", "Västerås SK", "Örebro SK", "BK Forward", "IFK Eskilstuna", "AFC Eskilstuna", "IK Sirius", "Enköpings SK"]
+    },
+    "REG_NORRLAND": {
+            label: "Norrlandslag",
+            teams: ["Umeå FC", "GIF Sundsvall", "IFK Sundsvall", "Bodens BK", "IFK Luleå", "Friska Viljor FC", "Östersunds FK", "Skellefteå FF"]
+    },
+    "REG_BRUKEN": {
+                    label: "Bruksortslag",
+                    teams: ["Degerfors IF", "Sandvikens IF", "Sandvikens AIK", "IK Brage", "Dalkurd FF", "Hallstahammars SK", "Åtvidabergs FF"]
+    }
+};
+
+window.renderMiniLeagueTable = function() {
+    if (typeof MATCH_DATA === 'undefined') return;
+
+    const seasonSelect = document.getElementById('table-season');
+    const seasonVal = seasonSelect ? seasonSelect.value : '';
+    const seasonText = (seasonSelect && seasonSelect.selectedIndex >= 0) 
+        ? seasonSelect.options[seasonSelect.selectedIndex].text.trim() 
+        : seasonVal;
+    const miniType = document.getElementById('table-minileague') ? document.getElementById('table-minileague').value : 'TOP4';
+    const winPts = document.getElementById('table-points') ? parseInt(document.getElementById('table-points').value, 10) : 3;
+
+    // 0. DÖLJ SKYTTEKUNG-BLOCKET (Justera ID nedan om din behållare heter något annat)
+    ['table-top-scorers', 'skyttekung-container', 'top-scorer-container', 'season-top-scorers'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+    });
+
+    // Hjälpfunktion för svenska ordningstal (1:a, 2:a, 3:e, 11:e, 12:e...)
+    const formatRank = n => n + ((n % 10 === 1 || n % 10 === 2) && n !== 11 && n !== 12 ? ':a' : ':e');
+
+    // 1. Filtrera fram alla giltiga matcher för vald säsong
+    const seasonMatches = MATCH_DATA.filter(m => {
+        if (m.Annullerad) return false;
+        let checkYear = String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim();
+        let checkSas = String(m.Säs || '').trim();
+        let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear, 10) + 1).toString().slice(2) : "";
+        return (checkYear === seasonVal || checkSas === seasonVal || checkHybrid === seasonVal);
+    });
+
+    // Hjälpfunktion för att bygga tabell + spara de ingående matcherna
+    function buildStandings(matchesList, allowedTeamsSet = null) {
+        let map = {};
+        let totalGoals = 0, matchCount = 0, totalAtt = 0, attMatches = 0;
+        let includedMatches = [];
+
+        if (allowedTeamsSet) {
+            allowedTeamsSet.forEach(t => {
+                map[t] = { lag: t, sp: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, p: 0 };
+            });
+        }
+
+        matchesList.forEach(m => {
+            let h = m.Hemmalag;
+            let b = m.Bortalag;
+            if (allowedTeamsSet && (!allowedTeamsSet.has(h) || !allowedTeamsSet.has(b))) return;
+
+            let hm = parseInt(m.HM, 10);
+            let bm = parseInt(m.BM, 10);
+            if (isNaN(hm) || isNaN(bm)) return;
+
+            includedMatches.push(m);
+
+            if (!map[h]) map[h] = { lag: h, sp: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, p: 0 };
+            if (!map[b]) map[b] = { lag: b, sp: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, p: 0 };
+
+            map[h].sp++; map[b].sp++;
+            map[h].gm += hm; map[h].im += bm;
+            map[b].gm += bm; map[b].im += hm;
+
+            if (hm > bm) { map[h].v++; map[h].p += winPts; map[b].f++; }
+            else if (bm > hm) { map[b].v++; map[b].p += winPts; map[h].f++; }
+            else { map[h].o++; map[h].p += 1; map[b].o++; map[b].p += 1; }
+
+            totalGoals += (hm + bm);
+            matchCount++;
+
+            let pub = parseInt(String(m.Publik || '0').replace(/\\s/g, ''), 10);
+            if (!isNaN(pub) && pub > 0) { totalAtt += pub; attMatches++; }
+        });
+
+        let sorted = Object.values(map).sort((a, b) => {
+            if (b.p !== a.p) return b.p - a.p;
+            let diffA = a.gm - a.im, diffB = b.gm - b.im;
+            if (diffB !== diffA) return diffB - diffA;
+            if (b.gm !== a.gm) return b.gm - a.gm;
+            return a.lag.localeCompare(b.lag, 'sv');
+        });
+
+        // Sortera ingående matcher kronologiskt
+        includedMatches.sort((a, b) => String(a.Datum || a.Matchdatum || '').localeCompare(String(b.Datum || b.Matchdatum || '')));
+
+        return { sorted, totalGoals, matchCount, totalAtt, attMatches, includedMatches };
+    }
+
+    // 2. Räkna ut säsongens fullständiga sluttabell + spara varje lags verkliga slutplacering
+    const fullSeason = buildStandings(seasonMatches);
+    const fullRankMap = {};
+    fullSeason.sorted.forEach((t, idx) => { fullRankMap[t.lag] = idx + 1; });
+
+    let targetTeams = new Set();
+    let titleLabel = "";
+
+    if (miniType === 'TOP4') {
+        titleLabel = "Topp 4";
+        fullSeason.sorted.slice(0, 4).forEach(t => targetTeams.add(t.lag));
+    } else if (miniType === 'BOT4') {
+        titleLabel = "Botten 4";
+        fullSeason.sorted.slice(-4).forEach(t => targetTeams.add(t.lag));
+    } else if (miniType === 'NEWCOMERS' || miniType === 'NEWCOMERS_DOWN' || miniType === 'NEWCOMERS_UP') {
+        const sasKey = seasonMatches.length > 0 ? seasonMatches[0].Säs : seasonVal;
+        const hasMerits = (typeof TEAM_MERITS !== 'undefined' && TEAM_MERITS[sasKey]);
+
+        if (hasMerits) {
+            const seasonMerits = TEAM_MERITS[sasKey];
+            if (miniType === 'NEWCOMERS') titleLabel = "Alla nya i serien";
+            if (miniType === 'NEWCOMERS_DOWN') titleLabel = "Nedflyttade från Allsvenskan";
+            if (miniType === 'NEWCOMERS_UP') titleLabel = "Uppflyttade från Ettan";
+
+            fullSeason.sorted.forEach(t => {
+                const nyaStatus = seasonMerits[t.lag] ? seasonMerits[t.lag].nya : "";
+                if (miniType === 'NEWCOMERS' && (nyaStatus === 'Från Allsvenskan' || nyaStatus === 'Nykomling')) targetTeams.add(t.lag);
+                else if (miniType === 'NEWCOMERS_DOWN' && nyaStatus === 'Från Allsvenskan') targetTeams.add(t.lag);
+                else if (miniType === 'NEWCOMERS_UP' && nyaStatus === 'Nykomling') targetTeams.add(t.lag);
+            });
+        } else {
+            // Fallback för Allsvenskan (jämför mot föregående år i rullistan)
+            titleLabel = "Nykomlingsligan";
+            const prevIdx = seasonSelect ? seasonSelect.selectedIndex + 1 : -1;
+            if (prevIdx >= 0 && prevIdx < seasonSelect.options.length) {
+                const prevSeasonVal = seasonSelect.options[prevIdx].value;
+                const prevTeams = new Set();
+                MATCH_DATA.forEach(m => {
+                    if (m.Annullerad) return;
+                    let checkYear = String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim();
+                    let checkSas = String(m.Säs || '').trim();
+                    let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear, 10) + 1).toString().slice(2) : "";
+                    if (checkYear === prevSeasonVal || checkSas === prevSeasonVal || checkHybrid === prevSeasonVal) {
+                        if (m.Hemmalag) prevTeams.add(m.Hemmalag);
+                        if (m.Bortalag) prevTeams.add(m.Bortalag);
+                    }
+                });
+                fullSeason.sorted.forEach(t => { if (!prevTeams.has(t.lag)) targetTeams.add(t.lag); });
+            }
+        }
+    } else if (MINI_LEAGUE_REGIONS[miniType]) {
+        const reg = MINI_LEAGUE_REGIONS[miniType];
+        titleLabel = reg.label;
+        const regTeamsLower = reg.teams.map(t => t.toLowerCase());
+        fullSeason.sorted.forEach(t => {
+            if (regTeamsLower.includes(t.lag.toLowerCase())) targetTeams.add(t.lag);
+        });
+    }
+
+    // SPECIALFALL: FORMLIGAN (Sista 5 matcherna)
+    if (miniType === 'FORM5') {
+        const N = 5;
+        const sortedMatches = [...seasonMatches].sort((a, b) => String(a.Datum || a.Matchdatum || '').localeCompare(String(b.Datum || b.Matchdatum || '')));
+
+        let formList = fullSeason.sorted.map(t => {
+            const teamName = t.lag;
+            const teamMatches = sortedMatches.filter(m =>
+                (m.Hemmalag === teamName || m.Bortalag === teamName) &&
+                !isNaN(parseInt(m.HM, 10)) && !isNaN(parseInt(m.BM, 10))
+            ).slice(-N);
+
+            let row = { lag: teamName, sp: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, p: 0, form: [] };
+            teamMatches.forEach(m => {
+                let isHome = (m.Hemmalag === teamName);
+                let gFor = isHome ? parseInt(m.HM, 10) : parseInt(m.BM, 10);
+                let gAg  = isHome ? parseInt(m.BM, 10) : parseInt(m.HM, 10);
+
+                row.sp++; row.gm += gFor; row.im += gAg;
+                if (gFor > gAg) { row.v++; row.p += winPts; row.form.push('<span class="inline-block w-4 h-4 leading-4 text-[10px] font-bold text-center rounded bg-emerald-500 text-white">V</span>'); }
+                else if (gFor < gAg) { row.f++; row.form.push('<span class="inline-block w-4 h-4 leading-4 text-[10px] font-bold text-center rounded bg-rose-500 text-white">F</span>'); }
+                else { row.o++; row.p += 1; row.form.push('<span class="inline-block w-4 h-4 leading-4 text-[10px] font-bold text-center rounded bg-slate-400 text-white">O</span>'); }
+            });
+            return row;
+        }).sort((a, b) => b.p - a.p || (b.gm - b.im) - (a.gm - a.im) || b.gm - a.gm);
+
+        document.getElementById('table-results')?.classList.remove('hidden');
+        document.getElementById('table-legend')?.classList.add('hidden');
+        document.getElementById('table-goal-stats')?.classList.add('hidden');
+        document.getElementById('table-title').innerText = `Mini-liga (Formligan – sista ${N}): ${seasonText}`;
+
+        document.getElementById('league-table-head').innerHTML = `
+            <tr>
+                <th class="py-3 px-4 w-12">Plac</th>
+                <th class="py-3 px-4">Lag <span class="text-[11px] font-normal text-slate-400">(Slutplac.)</span></th>
+                <th class="py-3 px-4 text-center">Sp</th><th class="py-3 px-4 text-center">V</th>
+                <th class="py-3 px-4 text-center">O</th><th class="py-3 px-4 text-center">F</th>
+                <th class="py-3 px-4 text-center">GM-IM</th><th class="py-3 px-4 text-center">+/-</th>
+                <th class="py-3 px-4 text-center font-bold">P</th><th class="py-3 px-4 text-center">Form</th>
+            </tr>`;
+
+        document.getElementById('league-table-body').innerHTML = formList.map((t, idx) => {
+            let diff = t.gm - t.im;
+            let diffStr = diff > 0 ? `+${diff}` : `${diff}`;
+            let diffClass = diff > 0 ? 'text-emerald-600 font-semibold' : (diff < 0 ? 'text-rose-600 font-semibold' : 'text-slate-500');
+            let realRank = fullRankMap[t.lag] ? `<span class="text-xs font-normal text-slate-400 ml-1.5">(${formatRank(fullRankMap[t.lag])})</span>` : '';
+            return `
+            <tr class="hover:bg-slate-50 transition-colors">
+                <td class="py-3 px-4 font-bold text-slate-700">${idx + 1}</td>
+                <td class="py-3 px-4 font-bold text-slate-900">${idx === 0 ? '🔥 ' : ''}${t.lag}${realRank}</td>
+                <td class="py-3 px-4 text-center text-slate-600">${t.sp}</td>
+                <td class="py-3 px-4 text-center text-emerald-600 font-medium">${t.v}</td>
+                <td class="py-3 px-4 text-center text-slate-600">${t.o}</td>
+                <td class="py-3 px-4 text-center text-rose-600 font-medium">${t.f}</td>
+                <td class="py-3 px-4 text-center text-slate-700">${t.gm} - ${t.im}</td>
+                <td class="py-3 px-4 text-center ${diffClass}">${diffStr}</td>
+                <td class="py-3 px-4 text-center font-black text-slate-900">${t.p}</td>
+                <td class="py-3 px-4 text-center"><div class="flex justify-center gap-1">${t.form.join('')}</div></td>
+            </tr>`;
+        }).join('');
+
+        const notesEl = document.getElementById('table-notes');
+        if (notesEl) {
+            notesEl.innerHTML = `<span class="text-indigo-700">ℹ️ Visar respektive lags ${N} sista spelade matcher under ${seasonText} (äldst till vänster, senast till höger).</span>`;
+            notesEl.classList.remove('hidden');
+        }
+        return;
+    }
+
+    // 3. Bygg själva Mini-ligan
+    const mini = buildStandings(seasonMatches, targetTeams);
+
+    // 4. Uppdatera UI
+    const resContainer = document.getElementById('table-results');
+    const titleEl = document.getElementById('table-title');
+    const statsEl = document.getElementById('table-goal-stats');
+    const legendEl = document.getElementById('table-legend');
+    const headEl = document.getElementById('league-table-head');
+    const bodyEl = document.getElementById('league-table-body');
+    const notesEl = document.getElementById('table-notes');
+
+    if (resContainer) resContainer.classList.remove('hidden');
+    if (legendEl) legendEl.classList.add('hidden');
+    if (titleEl) titleEl.innerText = `Mini-liga (${titleLabel}): ${seasonText}`;
+
+    if (statsEl) {
+        if (mini.matchCount > 0) {
+            let avgG = (mini.totalGoals / mini.matchCount).toFixed(2);
+            let attTxt = mini.attMatches > 0 ? ` | Publiksnitt: ${Math.round(mini.totalAtt / mini.attMatches).toLocaleString('sv-SE')}` : '';
+            statsEl.innerText = `${mini.matchCount} Matcher | ${mini.totalGoals} Mål (${avgG} per match)${attTxt}`;
+            statsEl.classList.remove('hidden');
+        } else {
+            statsEl.classList.add('hidden');
+        }
+    }
+
+    headEl.innerHTML = `
+        <tr>
+            <th class="py-3 px-4 w-12">Plac</th>
+            <th class="py-3 px-4">Lag <span class="text-[11px] font-normal text-slate-400">(Slutplac.)</span></th>
+            <th class="py-3 px-4 text-center">Sp</th><th class="py-3 px-4 text-center">V</th>
+            <th class="py-3 px-4 text-center">O</th><th class="py-3 px-4 text-center">F</th>
+            <th class="py-3 px-4 text-center">GM-IM</th><th class="py-3 px-4 text-center">+/-</th>
+            <th class="py-3 px-4 text-center font-bold">P</th>
+        </tr>`;
+
+    if (targetTeams.size < 2) {
+        bodyEl.innerHTML = `
+            <tr>
+                <td colspan="9" class="py-8 text-center text-slate-500 font-medium">
+                    Det spelades inga inbördes matcher för <strong>${titleLabel}</strong> under säsongen ${seasonText} (hittade ${targetTeams.size} lag i serien).
+                </td>
+            </tr>`;
+        if (notesEl) notesEl.classList.add('hidden');
+        return;
+    }
+
+    bodyEl.innerHTML = mini.sorted.map((t, idx) => {
+        let diff = t.gm - t.im;
+        let diffStr = diff > 0 ? `+${diff}` : `${diff}`;
+        let diffClass = diff > 0 ? 'text-emerald-600 font-semibold' : (diff < 0 ? 'text-rose-600 font-semibold' : 'text-slate-500');
+        let rankBadge = idx === 0 ? '🥇 ' : '';
+        let realRank = fullRankMap[t.lag] ? `<span class="text-xs font-normal text-slate-400 ml-1.5">(${formatRank(fullRankMap[t.lag])})</span>` : '';
+
+        return `
+        <tr class="hover:bg-slate-50 transition-colors">
+            <td class="py-3 px-4 font-bold text-slate-700">${idx + 1}</td>
+            <td class="py-3 px-4 font-bold text-slate-900">${rankBadge}${t.lag}${realRank}</td>
+            <td class="py-3 px-4 text-center text-slate-600">${t.sp}</td>
+            <td class="py-3 px-4 text-center text-emerald-600 font-medium">${t.v}</td>
+            <td class="py-3 px-4 text-center text-slate-600">${t.o}</td>
+            <td class="py-3 px-4 text-center text-rose-600 font-medium">${t.f}</td>
+            <td class="py-3 px-4 text-center text-slate-700">${t.gm} - ${t.im}</td>
+            <td class="py-3 px-4 text-center ${diffClass}">${diffStr}</td>
+            <td class="py-3 px-4 text-center font-black text-slate-900">${t.p}</td>
+        </tr>`;
+    }).join('');
+
+    // 5. KLICKBAR MATCHLISTA UNDER TABELLEN (Kopplad till openMatchDetailsModal)
+    if (notesEl) {
+        let matchCardsHtml = "";
+        if (mini.includedMatches.length > 0) {
+            const cards = mini.includedMatches.map(m => {
+                let mId = String(m.Match_ID || m.match_id || m.MatchId || m.Matchnr || '').replace('.0', '').trim();
+                let clickAttr = mId ? `onclick="if(typeof openMatchDetailsModal === 'function') openMatchDetailsModal('${mId}')"` : '';
+                let dateStr = m.Matchdatum ? String(m.Matchdatum).slice(0, 10) : (m.Datum ? String(m.Datum).slice(0, 10) : '');
+                return `
+                <div ${clickAttr} class="flex items-center justify-between bg-white border border-slate-200 rounded px-2.5 py-1.5 text-xs ${mId ? 'cursor-pointer hover:bg-indigo-50 hover:border-indigo-300 transition-colors' : ''}" title="Klicka för matchdetaljer">
+                    <span class="text-[10px] text-slate-400 font-mono mr-2">${dateStr}</span>
+                    <span class="font-medium text-slate-700 truncate flex-1 text-right">${m.Hemmalag}</span>
+                    <span class="font-mono font-bold text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded mx-2">${m.HM}-${m.BM}</span>
+                    <span class="font-medium text-slate-700 truncate flex-1 text-left">${m.Bortalag}</span>
+                </div>`;
+            }).join('');
+
+            matchCardsHtml = `
+                <div class="mt-2 pt-2 border-t border-slate-200">
+                    <div class="text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-2">Ingående matcher (${mini.includedMatches.length} st) – klicka för matchfakta:</div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 font-normal">
+                        ${cards}
+                    </div>
+                </div>`;
+        }
+
+        notesEl.innerHTML = `
+            <span class="text-indigo-700">ℹ️ Visar enbart inbördes seriematcher mellan de ${targetTeams.size} lagen i gruppen (${titleLabel}) under ${seasonText}.</span>
+            ${matchCardsHtml}
+        `;
+        notesEl.classList.remove('hidden');
+    }
+};
         // ==========================================
 // 1. HJÄLPFUNKTIONER (Tid och Matchräkning)
 // ==========================================
@@ -3245,8 +5956,28 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
         fastestItem = searchList[0]; // Vinnaren är korad!
     }
 
-    // --- SORTERA LISTAN FÖR ANVÄNDAREN ---
-    if (window.prem_sort === 'player') {
+    // ========================================================
+    // --- NYTT: FILTRERA OCH SORTERA LISTAN (INKL. MATCHDAG 1) ---
+    // ========================================================
+    if (window.prem_sort === 'day1') {
+        // 1. Hitta det absolut tidigaste datumet den här säsongen
+        let earliestDate = "9999-12-31";
+        flatList.forEach(item => {
+            let d = String(item.datum).trim();
+            if (d && d !== "" && d !== "Okänd" && d !== "NaT" && d < earliestDate) {
+                earliestDate = d;
+            }
+        });
+
+        // 2. Filtrera bort alla mål som INTE gjordes på detta datum
+        if (earliestDate !== "9999-12-31") {
+            flatList = flatList.filter(item => String(item.datum).trim() === earliestDate);
+        }
+
+        // 3. Sortera de kvarvarande målen enbart på matchminut
+        flatList.sort((a, b) => a.sortMin - b.sortMin);
+
+    } else if (window.prem_sort === 'player') {
         flatList.sort((a, b) => String(a.skytt).localeCompare(String(b.skytt), 'sv'));
     } else if (window.prem_sort === 'time') {
         flatList.sort((a, b) => {
@@ -3256,10 +5987,18 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
     } else {
         flatList.sort((a, b) => String(a.lag).localeCompare(String(b.lag), 'sv'));
     }
+    // ========================================================
 
     // --- BYGG UTRITNING ---
     // Kontrollera webbläsarens "minne". Är den utfälld sedan tidigare?
     let hiddenClass = window.prem_expanded ? "" : "hidden";
+
+    // Informell banner som bara visas när "Matchdag 1" är vald
+    let day1Banner = window.prem_sort === 'day1' 
+        ? `<div class="bg-indigo-50 text-indigo-800 text-[11px] px-4 py-2 border-b border-indigo-100 text-center font-medium">
+            <span class="mr-1">ℹ️</span> Endast mål från säsongens <b>allra första matchdag</b> visas.
+           </div>` 
+        : "";
 
     let html = `
     <div class="mt-4 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden w-full">
@@ -3271,17 +6010,29 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
                     <option value="team" ${window.prem_sort === 'team' ? 'selected' : ''}>Klubb (A-Ö)</option>
                     <option value="player" ${window.prem_sort === 'player' ? 'selected' : ''}>Spelare (A-Ö)</option>
                     <option value="time" ${window.prem_sort === 'time' ? 'selected' : ''}>Snabbaste mål (Match + Tid)</option>
+                    <option value="day1" ${window.prem_sort === 'day1' ? 'selected' : ''}>Endast Matchdag 1 (Snabba mål)</option>
                 </select>
                 <span class="text-xs text-slate-300 bg-slate-600 px-2 py-1 rounded-md" title="Klicka på det mörka fältet för att fälla ut/in">Fäll ut/in</span>
             </div>
         </div>
         <div id="prem-scorers-list" class="divide-y divide-slate-100 ${hiddenClass}">
+            ${day1Banner}
     `;
 
-    flatList.forEach(item => {
+    window._premSeasonRefs = [];
+    if (typeof window.openPremSeasonRef !== 'function') {
+        window.openPremSeasonRef = function(refIdx) {
+            const r = window._premSeasonRefs && window._premSeasonRefs[refIdx];
+            if (r && typeof window.openChronoSeasonMatches === 'function') {
+                window.openChronoSeasonMatches(r.rawName, r.season, r.club);
+            }
+        };
+    }
+
+    flatList.forEach((item, index) => {
         let isDN = (item.not || "").toLowerCase().includes('dn-klockan') || (item.not || "").toLowerCase().includes('dn');
         
-        // --- NY GULD-LOGIK: Exakt matchning mot vinnaren ---
+        // --- GULD-LOGIK: Exakt matchning mot vinnaren ---
         let isFastestOverall = false;
         if (fastestItem && item.lag === fastestItem.lag && item.skytt === fastestItem.skytt && item.sortMin === fastestItem.sortMin) {
             isFastestOverall = true;
@@ -3289,6 +6040,11 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
         
         let isGold = isDN || isFastestOverall;
         let icon = isDN ? '⏱️' : (isFastestOverall ? '🏅' : '⚽'); 
+        
+        // Vid day1-sortering lägger vi in en numrerad bricka (1, 2, 3...) bredvid bollen
+        if (window.prem_sort === 'day1') {
+            icon = `<span class="bg-indigo-100 text-indigo-800 text-[10px] px-1.5 py-0.5 rounded mr-1 font-black">${index + 1}</span> ⚽`;
+        }
         
         let displayNot = item.not || "";
         if (isFastestOverall && !displayNot) displayNot = "Snabbaste premiärmålet";
@@ -3300,7 +6056,9 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
             }
         }
 
+        let displayName = String(item.skytt || '').replace(/\\s*\\(\\d{4}\\)/g, '').trim();
         let nameStyle = isGold ? 'text-amber-600 font-extrabold' : 'text-slate-800 font-bold';
+        let nameHoverStyle = isGold ? 'hover:text-amber-800' : 'hover:text-blue-600';
         let timeStyle = isGold ? 'text-amber-600 font-black' : 'text-slate-700 font-semibold';
         let notText = displayNot ? `<span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 ${isGold ? 'bg-amber-100 text-amber-700 border-amber-300' : 'bg-slate-100 text-slate-600 border-slate-200'} rounded border ml-2">${displayNot}</span>` : "";
         
@@ -3315,12 +6073,29 @@ function buildPremiereScorersHTML(originalSeasonStr, displaySeason) {
         
         let ageText = item.alder ? `<span class="text-xs font-normal text-slate-500 ml-1">(${item.alder} år)</span>` : "";
 
+        // Gör spelarnamnet klickbart (hoppa över ev. självmål/okänd spelare)
+        let skyttLower = String(item.skytt || '').toLowerCase();
+        let isClickableScorer = Boolean(item.skytt) && !skyttLower.includes('självmål') && !skyttLower.includes('sjm') && !skyttLower.includes('okänd');
+        let scorerNameHtml = `<span class="${nameStyle} text-base">${displayName}</span>`;
+
+        if (isClickableScorer) {
+            const premRefIdx = window._premSeasonRefs.length;
+            window._premSeasonRefs.push({
+                rawName: item.skytt,
+                season: originalSeasonStr,
+                club: item.lag || ''
+            });
+            scorerNameHtml = `<span onclick="window.openPremSeasonRef(${premRefIdx})"
+                class="${nameStyle} text-base cursor-pointer ${nameHoverStyle} transition-colors"
+                title="Klicka för att se spelarens målmatcher under ${originalSeasonStr}">${displayName}</span>`;
+        }
+
         html += `
         <div class="p-4 hover:bg-slate-50 transition-colors flex flex-col sm:flex-row justify-between sm:items-center gap-3">
             <div>
                 <div class="flex items-center">
                     <span class="text-lg mr-2" title="${isGold ? 'Guldmarkerad vid snabbaste mål' : ''}">${icon}</span>
-                    <span class="${nameStyle} text-base">${item.skytt}</span>
+                    ${scorerNameHtml}
                     ${ageText} ${notText}
                 </div>
                 <div class="text-xs text-slate-500 mt-1 uppercase tracking-wider font-semibold flex items-center gap-2">
@@ -3423,10 +6198,23 @@ window.renderTopScorers = function(seasonStr) {
             ageText = age !== "" ? `<span class="text-sm font-normal text-slate-500 ml-1 block mt-1">Ålder: ${age} år</span>` : "";
         }
 
+                // 1. Skydda originalnamnet från apostrofer för att inte krascha modalen
+                let safeRawName = String(player.Namn).replace(/'/g, "\\'"); 
+                
+                // 2. Använd Superettans egen namntvätt (formatPersonName) för skärmen
+                let displayName = typeof window.formatPersonName === 'function' ? window.formatPersonName(player.Namn) : player.Namn;
+
                 return `
-                <div class="flex flex-col p-4 bg-gradient-to-br from-amber-50 to-white rounded-xl shadow-sm border border-amber-200 flex-1 min-w-[240px]">
+                <div onclick="if(window.openScorerModal) window.openScorerModal('${safeRawName}')" 
+                     class="flex flex-col p-4 bg-gradient-to-br from-amber-50 to-white rounded-xl shadow-sm border border-amber-200 flex-1 min-w-[240px] cursor-pointer hover:shadow-md transition-shadow relative">
+                    
+                    <!-- Sökikon för att visa att den är klickbar -->
+                    <div class="absolute top-3 right-3 text-amber-300 opacity-50 hover:opacity-100">
+                        🔍
+                    </div>
+
                     <div class="text-amber-600 text-[10px] font-black uppercase tracking-widest mb-1">Skyttekung ${localDispSeason}</div>
-                    <div class="text-slate-800 font-black text-xl leading-none">${typeof window.formatPersonName === 'function' ? window.formatPersonName(player.Namn) : player.Namn}</div>
+                    <div class="text-slate-800 font-black text-xl leading-none hover:text-amber-600 transition-colors">${displayName}</div>
                     ${ageText}
                     <div class="text-slate-500 text-sm font-medium mt-2">Klubb: <span class="text-slate-700">${player.Klubb}</span></div>
                     <div class="mt-3 flex items-end gap-1">
@@ -3579,7 +6367,19 @@ window.renderTopScorers = function(seasonStr) {
             `;
 
             let html = arr.map((r, i) => `
-                <tr class="hover:bg-slate-50"><td class="px-4 py-2 font-bold text-slate-500">${i+1}</td><td class="px-4 py-2 font-medium">${r.team}</td><td class="px-4 py-2 text-center bg-slate-50 text-xs text-slate-500">${r.firstS} - ${r.lastS}</td><td class="px-4 py-2 text-center bg-slate-50 font-bold">${r.seasons.size}</td><td class="px-4 py-2 text-center">${r.pld}</td><td class="px-4 py-2 text-center text-emerald-600">${r.w}</td><td class="px-4 py-2 text-center text-slate-500">${r.d}</td><td class="px-4 py-2 text-center text-rose-600">${r.l}</td><td class="px-4 py-2 text-center">${r.gf} - ${r.ga}</td><td class="px-4 py-2 text-center font-bold ${r.gd > 0 ? 'text-emerald-600' : r.gd < 0 ? 'text-rose-600' : ''}">${r.gd > 0 ? '+'+r.gd : r.gd}</td><td class="px-4 py-2 text-center font-black bg-blue-50/50">${r.pts}</td></tr>
+                <tr onclick="openMarathonTeamModal('${String(r.team).replace(/'/g, "\\'")}')" class="hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att se alla säsonger för ${r.team}">
+                    <td class="px-4 py-2 font-bold text-slate-500">${i+1}</td>
+                    <td class="px-4 py-2 font-medium text-slate-800 hover:text-blue-600">${r.team}</td>
+                    <td class="px-4 py-2 text-center bg-slate-50 text-xs text-slate-500">${r.firstS} - ${r.lastS}</td>
+                    <td class="px-4 py-2 text-center bg-slate-50 font-bold">${r.seasons.size}</td>
+                    <td class="px-4 py-2 text-center">${r.pld}</td>
+                    <td class="px-4 py-2 text-center text-emerald-600">${r.w}</td>
+                    <td class="px-4 py-2 text-center text-slate-500">${r.d}</td>
+                    <td class="px-4 py-2 text-center text-rose-600">${r.l}</td>
+                    <td class="px-4 py-2 text-center">${r.gf} - ${r.ga}</td>
+                    <td class="px-4 py-2 text-center font-bold ${r.gd > 0 ? 'text-emerald-600' : r.gd < 0 ? 'text-rose-600' : ''}">${r.gd > 0 ? '+'+r.gd : r.gd}</td>
+                    <td class="px-4 py-2 text-center font-black bg-blue-50/50">${r.pts}</td>
+                </tr>
             `).join('');
 
             // --- NYTT: Anpassad etikett för målen ---
@@ -3656,7 +6456,10 @@ window.renderTopScorers = function(seasonStr) {
                     let origH = m.Hemmalag_Org || m.Hemmalag;
                     let origB = m.Bortalag_Org || m.Bortalag;
 
-                    mHtml += `<div class="flex justify-between items-center text-xs p-2 border-b border-slate-50 hover:bg-slate-50"><span class="w-1/4 text-slate-500">${m.Omgång||'-'} | ${formatDate(m.Matchdatum, m.År)}</span><span class="w-1/4 text-right ${isHome?'font-bold':''}">${origH}</span><span class="w-1/6 text-center font-mono font-bold ${resClass} rounded px-1">${m.HM}-${m.BM}</span><span class="w-1/4 ${!isHome?'font-bold':''}">${origB}</span></div>`;
+                    // Fånga matchens ID
+                    let matchId = m.Match_ID || m.Matchnr;
+
+                    mHtml += `<div onclick="if(window.openMatchDetailsModal) window.openMatchDetailsModal('${matchId}')" class="flex justify-between items-center text-xs p-2 border-b border-slate-50 hover:bg-slate-100 cursor-pointer transition-colors group"><span class="w-1/4 text-slate-500 group-hover:text-slate-800 transition-colors">${m.Omgång||'-'} | ${formatDate(m.Matchdatum, m.År)}</span><span class="w-1/4 text-right ${isHome?'font-bold text-slate-800':'text-slate-600'}">${origH}</span><span class="w-1/6 text-center font-mono font-bold ${resClass} rounded px-1 group-hover:shadow-sm">${m.HM}-${m.BM}</span><span class="w-1/4 ${!isHome?'font-bold text-slate-800':'text-slate-600'}">${origB}</span></div>`;
                 });
                 
                 html += `<div><h4 class="font-bold text-slate-800 mb-2">${displayTeamName}</h4><div class="flex gap-4 text-sm mb-3"><div class="bg-slate-50 px-3 py-1 rounded border border-slate-100">Matcher: <b>${tMatches.length}</b></div><div class="bg-slate-50 px-3 py-1 rounded border border-slate-100 text-emerald-600">V: <b>${w}</b></div><div class="bg-slate-50 px-3 py-1 rounded border border-slate-100 text-slate-600">O: <b>${d}</b></div><div class="bg-slate-50 px-3 py-1 rounded border border-slate-100 text-rose-600">F: <b>${l}</b></div><div class="bg-slate-50 px-3 py-1 rounded border border-slate-100">Mål: <b>${gf}-${ga}</b></div></div><div class="border border-slate-200 rounded max-h-64 overflow-y-auto custom-scroll">${mHtml}</div></div>`;
@@ -3988,6 +6791,7 @@ window.renderTopScorers = function(seasonStr) {
             let teamsToAnalyze = Object.keys(finalTable.ranks);
             if (focus === 'top') teamsToAnalyze = finalTable.sortedArray.slice(0, 3).map(r => r.team);
             else if (focus === 'bottom') teamsToAnalyze = finalTable.sortedArray.slice(-3).map(r => r.team);
+            else if (focus === 'winner') teamsToAnalyze = [finalTable.sortedArray[0].team]; // HÄR ÄR DEN MAGISKA RADEN
 
             let totalError = 0; teamsToAnalyze.forEach(t => { totalError += Math.abs(targetTable.ranks[t] - finalTable.ranks[t]); });
             let mae = totalError / teamsToAnalyze.length; 
@@ -4064,8 +6868,11 @@ window.renderTopScorers = function(seasonStr) {
 
         const finalTable = getTableAtRound(maxRound); const finalRanks = finalTable.ranks;
         let teamsToAnalyze = Object.keys(finalRanks);
+        
+        // --- ÄNDRING: LADE TILL 'WINNER' ---
         if (focus === 'top') teamsToAnalyze = finalTable.sortedArray.slice(0, 3).map(r => r.team);
         else if (focus === 'bottom') teamsToAnalyze = finalTable.sortedArray.slice(-3).map(r => r.team);
+        else if (focus === 'winner') teamsToAnalyze = [finalTable.sortedArray[0].team];
 
         let seasonDataObj = {};
         
@@ -4075,11 +6882,15 @@ window.renderTopScorers = function(seasonStr) {
                 let currentTable = getTableAtRound(r); let currentRanks = currentTable.ranks;
                 let totalError = 0; teamsToAnalyze.forEach(t => { totalError += Math.abs(currentRanks[t] - finalRanks[t]); });
                 let meanError = totalError / teamsToAnalyze.length;
-                let spearman = focus === 'all' ? calculateSpearman(currentRanks, finalRanks, teamsToAnalyze) : calculateSubsetSpearman(currentRanks, finalRanks, teamsToAnalyze);
+                // --- ÄNDRING: Spearman ignoreras om vi bara granskar 1 lag (Seriesegraren) ---
+                let spearman = 0;
+                if (teamsToAnalyze.length > 1) {
+                    spearman = focus === 'all' ? calculateSpearman(currentRanks, finalRanks, teamsToAnalyze) : calculateSubsetSpearman(currentRanks, finalRanks, teamsToAnalyze);
+                }
 
                 let key = r; // Index 1..N
                 if (!seasonBuckets[key]) seasonBuckets[key] = [];
-                seasonBuckets[key].push(meanError);
+                seasonBuckets[key].push({ mae: meanError, spearman: spearman });
 
                 if (seasonsToAnalyze.length === 1) {
                     seasonDataObj[key] = { mae: meanError, spearman: spearman, teams: teamsToAnalyze.map(t => ({ name: t, currentRank: currentRanks[t], finalRank: finalRanks[t], diff: currentRanks[t] - finalRanks[t] })).sort((a,b) => a.currentRank - b.currentRank) };
@@ -4096,7 +6907,7 @@ window.renderTopScorers = function(seasonStr) {
 
                 let key = left === 0 ? "Slut" : `-${left} omg`;
                 if (!seasonBuckets[left]) seasonBuckets[left] = [];
-                seasonBuckets[left].push(meanError);
+                seasonBuckets[left].push({ mae: meanError, spearman: spearman });
 
                 if (seasonsToAnalyze.length === 1) {
                     seasonDataObj[left] = { mae: meanError, spearman: spearman, teams: teamsToAnalyze.map(t => ({ name: t, currentRank: currentRanks[t], finalRank: finalRanks[t], diff: currentRanks[t] - finalRanks[t] })).sort((a,b) => a.currentRank - b.currentRank) };
@@ -4110,14 +6921,14 @@ window.renderTopScorers = function(seasonStr) {
                 let r = pct === 0 ? 1 : Math.max(1, Math.round(maxRound * (pct / 100)));
                 
                 let currentTable = getTableAtRound(r); 
-                let currentRanks = currentTable.ranks;
+                let currentRanks = currentTable.ranks;  
                 let totalError = 0; 
                 teamsToAnalyze.forEach(t => { totalError += Math.abs(currentRanks[t] - finalRanks[t]); });
                 let meanError = totalError / teamsToAnalyze.length;
                 let spearman = focus === 'all' ? calculateSpearman(currentRanks, finalRanks, teamsToAnalyze) : calculateSubsetSpearman(currentRanks, finalRanks, teamsToAnalyze);
 
                 if (!seasonBuckets[pct]) seasonBuckets[pct] = [];
-                seasonBuckets[pct].push(meanError);
+                seasonBuckets[pct].push({ mae: meanError, spearman: spearman });
 
                 if (seasonsToAnalyze.length === 1) {
                     seasonDataObj[pct] = { mae: meanError, spearman: spearman, teams: teamsToAnalyze.map(t => ({ name: t, currentRank: currentRanks[t], finalRank: finalRanks[t], diff: currentRanks[t] - finalRanks[t] })).sort((a,b) => a.currentRank - b.currentRank) };
@@ -4131,36 +6942,78 @@ window.renderTopScorers = function(seasonStr) {
     // --- BYGG GRAFDATA OCH LABELS ---
     let labels = [];
     let averagedErrors = [];
+    let averagedSpearman = []; 
 
     if (alignMode === "FORWARD") {
         let sortedKeys = Object.keys(seasonBuckets).map(Number).sort((a, b) => a - b);
         labels = sortedKeys.map(k => `Omg ${k}`);
-        averagedErrors = sortedKeys.map(k => seasonBuckets[k].reduce((a, b) => a + b, 0) / seasonBuckets[k].length);
+        averagedErrors = sortedKeys.map(k => seasonBuckets[k].reduce((sum, val) => sum + val.mae, 0) / seasonBuckets[k].length);
+        averagedSpearman = sortedKeys.map(k => seasonBuckets[k].reduce((sum, val) => sum + val.spearman, 0) / seasonBuckets[k].length);
     } else if (alignMode === "COUNTDOWN") {
-        let sortedKeys = Object.keys(seasonBuckets).map(Number).sort((a, b) => b - a); // Sortera baklänges (t.ex. 15 omgångar kvar till 0)
+        let sortedKeys = Object.keys(seasonBuckets).map(Number).sort((a, b) => b - a);
         labels = sortedKeys.map(k => k === 0 ? "Slut" : `-${k} omg`);
-        averagedErrors = sortedKeys.map(k => seasonBuckets[k].reduce((a, b) => a + b, 0) / seasonBuckets[k].length);
+        averagedErrors = sortedKeys.map(k => seasonBuckets[k].reduce((sum, val) => sum + val.mae, 0) / seasonBuckets[k].length);
+        averagedSpearman = sortedKeys.map(k => seasonBuckets[k].reduce((sum, val) => sum + val.spearman, 0) / seasonBuckets[k].length);
     } else if (alignMode === "PERCENT") {
         let sortedKeys = [0, 25, 50, 75, 100];
         labels = sortedKeys.map(k => k === 0 ? "0% (Omg 1)" : `${k}% av serien`);
-        averagedErrors = sortedKeys.map(k => seasonBuckets[k] ? (seasonBuckets[k].reduce((a, b) => a + b, 0) / seasonBuckets[k].length) : null);
+        averagedErrors = sortedKeys.map(k => seasonBuckets[k] ? (seasonBuckets[k].reduce((sum, val) => sum + val.mae, 0) / seasonBuckets[k].length) : null);
+        averagedSpearman = sortedKeys.map(k => seasonBuckets[k] ? (seasonBuckets[k].reduce((sum, val) => sum + val.spearman, 0) / seasonBuckets[k].length) : null);
     }
 
+    // Spara datan globalt
+    window.predictChartData = { labels: labels, mae: averagedErrors, spearman: averagedSpearman };
+    window.predictChartMetric = window.predictChartMetric || 'mae';
+
     document.getElementById('analysis-results').classList.remove('hidden'); 
+    updatePredictChart(); // Startar utritningen!
+} // <--- Här stängs runPredictabilityAnalysis()
+
+// =========================================================
+// --- NY FUNKTION FÖR ATT UPPDATERA GRAFEN ---
+// =========================================================
+function updatePredictChart() {
+    const metric = window.predictChartMetric || 'mae';
+    const dataObj = window.predictChartData;
+    if (!dataObj) return;
+
+    // Fixa CSS på knapparna
+    const btnMae = document.getElementById('btn-metric-mae');
+    const btnSpearman = document.getElementById('btn-metric-spearman');
+    if (btnMae && btnSpearman) {
+        if (metric === 'mae') {
+            btnMae.className = "px-4 py-1.5 rounded font-bold bg-white text-blue-700 shadow-sm transition-colors";
+            btnSpearman.className = "px-4 py-1.5 rounded font-bold text-slate-500 hover:text-slate-800 transition-colors";
+        } else {
+            btnSpearman.className = "px-4 py-1.5 rounded font-bold bg-white text-emerald-700 shadow-sm transition-colors";
+            btnMae.className = "px-4 py-1.5 rounded font-bold text-slate-500 hover:text-slate-800 transition-colors";
+        }
+    }
+
     const ctx = document.getElementById('analysisChart').getContext('2d');
-    if (analysisChartInstance) { analysisChartInstance.destroy(); }
+    if (window.analysisChartInstance) { window.analysisChartInstance.destroy(); }
     
-    analysisChartInstance = new Chart(ctx, {
+    // Sätt färger och konfiguration baserat på val
+    const isMae = metric === 'mae';
+    const chartData = isMae ? dataObj.mae : dataObj.spearman;
+    const labelText = isMae ? 'Genomsnittligt Positionsfel (MAE)' : 'Spearmans Korrelation';
+    const lineColor = isMae ? '#2563eb' : '#10b981'; // Blå för MAE, Smaragdgrön för Spearman
+    const bgColor = isMae ? 'rgba(37, 99, 235, 0.1)' : 'rgba(16, 185, 129, 0.1)';
+    const yAxisConfig = isMae 
+        ? { beginAtZero: true, title: { display: true, text: 'Placeringar ifrån facit' } }
+        : { min: -0.2, max: 1.0, title: { display: true, text: 'Korrelation (-1 till 1)' } }; // Hårdkodad Y-axel för Spearman så det blir snyggt!
+
+    window.analysisChartInstance = new Chart(ctx, {
         type: 'line', 
         data: { 
-            labels: labels, 
+            labels: dataObj.labels, 
             datasets: [{ 
-                label: 'Genomsnittligt Positionsfel (MAE)', 
-                data: averagedErrors, 
-                borderColor: '#2563eb', 
-                backgroundColor: 'rgba(37, 99, 235, 0.1)', 
+                label: labelText, 
+                data: chartData, 
+                borderColor: lineColor, 
+                backgroundColor: bgColor, 
                 borderWidth: 3, 
-                pointBackgroundColor: '#1e3a8a', 
+                pointBackgroundColor: lineColor, 
                 pointHoverRadius: 8, 
                 pointHoverBackgroundColor: '#f59e0b', 
                 fill: true, 
@@ -4169,36 +7022,25 @@ window.renderTopScorers = function(seasonStr) {
             }] 
         },
         options: { 
-            responsive: true, 
-            maintainAspectRatio: false, 
-            interaction: { mode: 'index', intersect: false }, 
+            responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false }, 
             plugins: { 
                 legend: { display: false }, 
-                tooltip: { 
-                    callbacks: { 
-                        label: function(c) { return ` MAE: ${c.parsed.y.toFixed(2)}`; } 
-                    } 
-                } 
+                tooltip: { callbacks: { label: function(c) { return ` Värde: ${c.parsed.y.toFixed(isMae?2:3)}`; } } } 
             }, 
-            scales: { 
-                y: { beginAtZero: true, title: { display: true, text: 'Positionsfel (MAE)' } }, 
-                x: { grid: { display: false } } 
-            },
+            scales: { y: yAxisConfig, x: { grid: { display: false } } },
             onClick: (e, activeEls) => { 
-                if (seasonsToAnalyze.length > 1) { 
-                    alert("Detaljerad tabell är endast tillgänglig när du granskar en enskild säsong, inte hela epoker/perioder."); 
-                    return; 
-                } 
-                if (activeEls.length > 0) { 
+                // Om de klickar på grafen öppnas info-panelen för den punkten
+                if (activeEls.length > 0 && globalAnalysisData) { 
                     const idx = activeEls[0].index; 
                     let selectedKey = idx + 1;
+                    const alignMode = document.getElementById('analysis-alignment').value;
                     if (alignMode === "COUNTDOWN") {
-                        let sortedKeys = Object.keys(seasonBuckets).map(Number).sort((a, b) => b - a);
+                        let sortedKeys = Object.keys(globalAnalysisData).map(Number).sort((a, b) => b - a);
                         selectedKey = sortedKeys[idx];
                     } else if (alignMode === "PERCENT") {
                         selectedKey = [25, 50, 75, 100][idx];
                     }
-                    showAnalysisDetails(selectedKey); 
+                    if (globalAnalysisData[selectedKey]) showAnalysisDetails(selectedKey); 
                 } 
             }
         }
@@ -4256,9 +7098,11 @@ function updateAnalysisInputLabels() {
             }
         }
         // ==========================================
-        // MATCHRESULTAT (Superettan - Endast slutresultat)
+        // MATCHRESULTAT (Superettan - Endast slutresultat, med Lagfilter & Hemma/Borta)
         // ==========================================
         if (typeof window.res_epoch === 'undefined') window.res_epoch = 'ALL';
+        if (typeof window.res_team === 'undefined') window.res_team = 'ALL';
+        if (typeof window.res_venue === 'undefined') window.res_venue = 'all';
 
         function renderResultatAnalys() {
             let headEl = document.getElementById('results-head');
@@ -4270,13 +7114,20 @@ function updateAnalysisInputLabels() {
             }
 
             let autoDecades = {};
+            let teamSet = new Set();
+
             MATCH_DATA.forEach(bm => {
+                if (!bm || bm.Annullerad) return;
+
                 let yr = parseInt(bm.År);
                 if (!isNaN(yr)) {
                     let dec = Math.floor(yr / 10) * 10 + "-talet";
                     if (!autoDecades[dec]) autoDecades[dec] = [];
                     if (!autoDecades[dec].includes(String(yr))) autoDecades[dec].push(String(yr));
                 }
+
+                if (bm.Hemmalag) teamSet.add(String(bm.Hemmalag).trim());
+                if (bm.Bortalag) teamSet.add(String(bm.Bortalag).trim());
             });
 
             let epochOptions = `<option value="ALL">Totalt (Alla säsonger)</option>`;
@@ -4299,19 +7150,52 @@ function updateAnalysisInputLabels() {
                 epochOptions += `</optgroup>`;
             }
 
+            let sortedTeams = Array.from(teamSet).sort((a, b) => a.localeCompare(b, 'sv'));
+            let teamOptions = `<option value="ALL">Välj lag (Alla lag)</option>`;
+            sortedTeams.forEach(t => {
+                let safeVal = t.replace(/"/g, '&quot;');
+                let sel = window.res_team === t ? 'selected' : '';
+                teamOptions += `<option value="${safeVal}" ${sel}>${t}</option>`;
+            });
+
+            let isTeamMode = window.res_team !== 'ALL';
+            let venueSuffix = isTeamMode
+                ? (window.res_venue === 'home' ? ' (Hemma)' : (window.res_venue === 'away' ? ' (Borta)' : ''))
+                : '';
+            let headerTitle = isTeamMode
+                ? `Frekvens av matchresultat – ${window.res_team}${venueSuffix}`
+                : `Frekvens av matchresultat`;
+            let resColLabel = isTeamMode ? `Resultat (Lag–Motst.)` : `Resultat`;
+
+            let venueToggleHtml = isTeamMode ? `
+                <div class="flex items-center gap-1 text-xs font-semibold bg-slate-700 p-1 rounded border border-slate-600">
+                    <button type="button" onclick="window.res_venue = 'all'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'all' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Totalt</button>
+                    <button type="button" onclick="window.res_venue = 'home'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'home' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Hemma</button>
+                    <button type="button" onclick="window.res_venue = 'away'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'away' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Borta</button>
+                </div>
+            ` : '';
+
             headEl.innerHTML = `
                 <tr>
                     <th colspan="4" class="px-4 py-3 bg-slate-800 border-b border-slate-700 text-white rounded-tl-lg rounded-tr-lg">
                         <div class="flex flex-col lg:flex-row items-start lg:items-center gap-4 justify-between">
-                            <span class="font-bold text-slate-200">Frekvens av matchresultat</span>
-                            <select onchange="window.res_epoch = this.value; renderResultatAnalys()" class="bg-slate-700 text-white text-xs font-bold p-1.5 rounded border border-slate-600 focus:ring-blue-500 focus:border-blue-500 cursor-pointer outline-none">
-                                ${epochOptions}
-                            </select>
+                            <span class="font-bold text-slate-200">${headerTitle}</span>
+                            <div class="flex flex-wrap gap-3 items-center">
+                                <select onchange="window.res_team = this.value; renderResultatAnalys()" class="bg-slate-700 text-white text-xs font-bold p-1.5 rounded border border-slate-600 focus:ring-blue-500 focus:border-blue-500 cursor-pointer outline-none max-w-[210px]">
+                                    ${teamOptions}
+                                </select>
+
+                                ${venueToggleHtml}
+
+                                <select onchange="window.res_epoch = this.value; renderResultatAnalys()" class="bg-slate-700 text-white text-xs font-bold p-1.5 rounded border border-slate-600 focus:ring-blue-500 focus:border-blue-500 cursor-pointer outline-none">
+                                    ${epochOptions}
+                                </select>
+                            </div>
                         </div>
                     </th>
                 </tr>
                 <tr>
-                    <th class="px-4 py-3 border-b border-slate-200 bg-slate-100 w-24">Resultat</th>
+                    <th class="px-4 py-3 border-b border-slate-200 bg-slate-100 whitespace-nowrap ${isTeamMode ? 'w-40' : 'w-24'}">${resColLabel}</th>
                     <th class="px-4 py-3 text-center border-l border-b border-slate-200 bg-slate-100">Antal Matcher</th>
                     <th class="px-4 py-3 text-center border-l border-b border-slate-200 bg-slate-100">Andel (%)</th>
                     <th class="px-4 py-3 border-l border-b border-slate-200 bg-slate-50 text-slate-600">Historik (Första - Senaste)</th>
@@ -4322,11 +7206,25 @@ function updateAnalysisInputLabels() {
             let totalMatches = 0;
             let totalGoalsMap = {};
             let cleanSheets = 0;
-            let doubleDigits = 0;
             let absoluteTotalGoals = 0;
+            let teamScoredTotal = 0;
+            let teamConcededTotal = 0;
 
             MATCH_DATA.forEach(bm => {
-                if (!bm) return;
+                if (!bm || bm.Annullerad) return;
+
+                let hTeam = bm.Hemmalag ? String(bm.Hemmalag).trim() : "";
+                let bTeam = bm.Bortalag ? String(bm.Bortalag).trim() : "";
+                let isHome = false;
+
+                if (isTeamMode) {
+                    if (hTeam === window.res_team) isHome = true;
+                    else if (bTeam === window.res_team) isHome = false;
+                    else return;
+
+                    if (window.res_venue === 'home' && !isHome) return;
+                    if (window.res_venue === 'away' && isHome) return;
+                }
 
                 let checkYear = String(bm.År || '').trim();
                 let checkSas = String(bm.Säs || '').trim();
@@ -4352,14 +7250,23 @@ function updateAnalysisInputLabels() {
                 if (!totalGoalsMap[sumGoals]) totalGoalsMap[sumGoals] = 0;
                 totalGoalsMap[sumGoals]++;
 
-                if (hm === 0) cleanSheets++;
-                if (b_m === 0) cleanSheets++;
-                if (hm >= 10) doubleDigits++;
-                if (b_m >= 10) doubleDigits++;
+                let resKey;
+                if (isTeamMode) {
+                    let teamGoals = isHome ? hm : b_m;
+                    let oppGoals = isHome ? b_m : hm;
+                    teamScoredTotal += teamGoals;
+                    teamConcededTotal += oppGoals;
 
-                let high = Math.max(hm, b_m);
-                let low = Math.min(hm, b_m);
-                let resKey = `${high}-${low}`;
+                    if (oppGoals === 0) cleanSheets++;
+                    resKey = `${teamGoals}-${oppGoals}`;
+                } else {
+                    if (hm === 0) cleanSheets++;
+                    if (b_m === 0) cleanSheets++;
+
+                    let high = Math.max(hm, b_m);
+                    let low = Math.min(hm, b_m);
+                    resKey = `${high}-${low}`;
+                }
                 
                 if (!resultsMap[resKey]) resultsMap[resKey] = { key: resKey, count: 0, seasons: [] };
                 resultsMap[resKey].count++;
@@ -4377,12 +7284,33 @@ function updateAnalysisInputLabels() {
                 let maxS = Math.max(...r.seasons);
                 let seasonText = (isFinite(minS) && isFinite(maxS)) ? (minS === maxS ? `${minS}` : `${minS}-${maxS}`) : "-";
 
+                let textColor = 'text-indigo-700';
+                let barColor = 'bg-indigo-500';
+                let outcomeBadge = '';
+
+                if (isTeamMode) {
+                    let parts = r.key.split('-').map(Number);
+                    if (parts[0] > parts[1]) {
+                        textColor = 'text-emerald-700';
+                        barColor = 'bg-emerald-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 align-middle">V</span>`;
+                    } else if (parts[0] < parts[1]) {
+                        textColor = 'text-rose-700';
+                        barColor = 'bg-rose-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 align-middle">F</span>`;
+                    } else {
+                        textColor = 'text-amber-700';
+                        barColor = 'bg-amber-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 align-middle">O</span>`;
+                    }
+                }
+
                 return `
                 <tr class="hover:bg-slate-50 border-b border-slate-50">
-                    <td class="px-4 py-3 font-black text-indigo-700 text-lg">${r.key}</td>
+                    <td class="px-4 py-3 font-black ${textColor} text-lg whitespace-nowrap">${r.key}${outcomeBadge}</td>
                     <td class="px-4 py-3 text-center border-l border-slate-100 font-bold text-slate-800">${r.count}</td>
                     <td class="px-4 py-3 text-center border-l border-slate-100 font-bold text-slate-500">
-                        <div class="flex items-center justify-between gap-2"><span>${pct}%</span><div class="w-20 h-2 bg-slate-200 rounded overflow-hidden flex-shrink-0"><div class="h-full bg-indigo-500" style="width: ${pct}%"></div></div></div>
+                        <div class="flex items-center justify-between gap-2"><span>${pct}%</span><div class="w-20 h-2 bg-slate-200 rounded overflow-hidden flex-shrink-0"><div class="h-full ${barColor}" style="width: ${pct}%"></div></div></div>
                     </td>
                     <td class="px-4 py-3 border-l border-slate-100 font-bold text-slate-600">${seasonText}</td>
                 </tr>`;
@@ -4398,9 +7326,16 @@ function updateAnalysisInputLabels() {
             if (tgArr.length === 0) tgHtml = `<tr><td colspan="2" class="px-3 py-4 text-center text-slate-400 italic">Ingen data</td></tr>`;
 
             let avgGoals = totalMatches > 0 ? (absoluteTotalGoals / totalMatches).toFixed(2) : "0.00";
+            let teamGoalDiffSub = isTeamMode 
+                ? `<div class="text-xs text-sky-700 mt-0.5">Lagets mål${venueSuffix.toLowerCase()}: <span class="font-bold">${teamScoredTotal}–${teamConcededTotal}</span></div>` 
+                : '';
+            let cleanSheetSub = isTeamMode 
+                ? `<div class="text-xs text-indigo-600 mt-1">Hållna av ${window.res_team}${venueSuffix}</div>` 
+                : '';
             
             let statsGrid = `
             <div class="p-6 bg-slate-50 border-t border-slate-200">
+                <h4 class="font-bold text-slate-700 mb-4 text-lg">Sammanfattande Statistik <span class="text-sm font-normal text-slate-500 ml-2">(${totalMatches} st matcher)</span></h4>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
                         <div class="bg-slate-700 text-white px-4 py-2 font-bold text-sm">Fördelning: Antal mål i matchen</div>
@@ -4413,11 +7348,20 @@ function updateAnalysisInputLabels() {
                     </div>
                     <div class="flex flex-col gap-4">
                         <div class="bg-sky-50 rounded-lg border border-sky-100 p-4 shadow-sm flex items-center justify-between">
-                            <div><div class="text-sky-500 text-xs font-bold uppercase tracking-wider">Målproduktion</div><div class="text-sky-900 font-black text-lg">Totalt antal mål</div><div class="text-xs text-sky-600 mt-1">Snitt per match: <span class="font-bold">${avgGoals} mål</span></div></div>
+                            <div>
+                                <div class="text-sky-500 text-xs font-bold uppercase tracking-wider">Målproduktion</div>
+                                <div class="text-sky-900 font-black text-lg">Totalt antal mål</div>
+                                <div class="text-xs text-sky-600 mt-1">Snitt per match: <span class="font-bold">${avgGoals} mål</span></div>
+                                ${teamGoalDiffSub}
+                            </div>
                             <div class="text-3xl font-black text-sky-600">${absoluteTotalGoals} <span class="text-sm font-normal text-sky-500">st</span></div>
                         </div>
                         <div class="bg-indigo-50 rounded-lg border border-indigo-100 p-4 shadow-sm flex items-center justify-between">
-                            <div><div class="text-indigo-400 text-xs font-bold uppercase tracking-wider">Defensiv styrka</div><div class="text-indigo-900 font-black text-lg">Hållna nollor</div></div>
+                            <div>
+                                <div class="text-indigo-400 text-xs font-bold uppercase tracking-wider">Defensiv styrka</div>
+                                <div class="text-indigo-900 font-black text-lg">Hållna nollor</div>
+                                ${cleanSheetSub}
+                            </div>
                             <div class="text-3xl font-black text-indigo-600">${cleanSheets} <span class="text-sm font-normal text-indigo-400">ggr</span></div>
                         </div>
                     </div>
@@ -4453,6 +7397,8 @@ function updateAnalysisInputLabels() {
             let refStats = {};
             const cleanNameUI = (nameStr) => nameStr.replace(/\\s\\d+$/, '').trim();
 
+            const refInfoObj = typeof REF_INFO !== 'undefined' ? REF_INFO : null;
+
             MATCH_DATA.forEach(bm => {
                 if (!bm) return;
 
@@ -4481,10 +7427,10 @@ function updateAnalysisInputLabels() {
 
                 let yr = parseInt(String(bm.År || bm.Säsong || '').substring(0, 4));
                 let domare = bm.Domare ? String(bm.Domare).trim() : "";
+                let ort = bm.Domarort ? String(bm.Domarort).trim() : "";
                 
                 if (domare && domare.toLowerCase() !== "okänd") {
-                    let cleanSearchRef = cleanNameUI(domare).toLowerCase();
-                    if (searchQ === "" || cleanSearchRef.includes(searchQ)) {
+                    if (window.matchesPersonSearch(domare, searchQ, refInfoObj, ort)) {
                         let key = domare; 
                         if (!refStats[key]) refStats[key] = { matches: 0, hWin: 0, draw: 0, aWin: 0, seasons: [] };
                         
@@ -4543,6 +7489,35 @@ function updateAnalysisInputLabels() {
                 return window.ref_sortAsc ? valA - valB : valB - valA;
             });
 
+            // --- NYTT: RITA UT SUMMARYBOXEN (DOMARE) ---
+                const summaryBox = document.getElementById('referees-summary');
+                if (summaryBox && arr.length > 0) {
+                    let sumMatcher = arr.reduce((sum, r) => sum + (r.matches || 0), 0);
+                    let sumH = arr.reduce((sum, r) => sum + (r.hWin || 0), 0);
+                    
+                    let homeWinPct = sumMatcher > 0 ? ((sumH / sumMatcher) * 100).toFixed(1) : 0;
+
+                    summaryBox.innerHTML = `
+                        <div class="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
+                            <div class="flex items-center gap-3">
+                                <span class="text-3xl font-black text-blue-700 drop-shadow-sm">⚖️ ${sumMatcher}</span> 
+                                <span class="text-blue-900/60 font-bold text-sm uppercase tracking-wider mt-1">Dömda Matcher</span>
+                            </div>
+                            <div class="hidden sm:block h-8 w-px bg-blue-200"></div>
+                            <div class="flex items-center gap-2" title="Hemmasegrar totalt vid denna sökning">
+                                <span class="text-xl font-black text-emerald-600">${homeWinPct}%</span>
+                                <span class="text-slate-500 font-semibold text-[11px] uppercase tracking-wider">Hemmasegrar</span>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-2 bg-white px-4 py-1.5 rounded-full shadow-sm border border-blue-100 mt-3 sm:mt-0">
+                            <span class="text-lg font-black text-blue-900">${arr.length}</span> 
+                            <span class="text-slate-500 font-bold text-xs uppercase tracking-widest">Rader</span>
+                        </div>`;
+                    summaryBox.classList.remove('hidden');
+                } else if (summaryBox) {
+                    summaryBox.classList.add('hidden');
+                }
+
             bodyEl.innerHTML = arr.map((r, i) => {
                 let pct1 = ((r.hWin / r.matches) * 100).toFixed(0);
                 let pctx = ((r.draw / r.matches) * 100).toFixed(0);
@@ -4576,145 +7551,7 @@ function updateAnalysisInputLabels() {
 
             if (arr.length === 0) bodyEl.innerHTML = `<tr><td colspan="7" class="px-4 py-8 text-center text-slate-500">Inga domare hittades.</td></tr>`;
         }
-        function openPersonModal(rawName, mode) {
-            let infoSource = mode === 'gk' ? (typeof GK_INFO !== 'undefined' ? GK_INFO : {}) : (typeof REF_INFO !== 'undefined' ? REF_INFO : {});
-            let personData = infoSource[rawName] || {};
-            
-            let fodd = personData.Född || null;
-            let avliden = personData.Avliden || null;
-            let fodelseAr = personData.År || null; 
-
-            document.getElementById('modal-name').innerText = formatPersonName(rawName);
-
-            // 1. Datum & Ålder (Med 100-års spärr)
-            let foddSv = fodd ? formatDateSv(fodd) : (fodelseAr ? fodelseAr : "");
-            let avlidenSv = avliden ? formatDateSv(avliden) : "";
-            let ageText = "";
-
-            if (fodd) {
-                if (avliden) {
-                    ageText = `Född: ${foddSv} &nbsp;|&nbsp; Avled: ${avlidenSv} (Blev ${calculateExactAge(fodd, avliden)} år)`;
-                } else {
-                    let currentAge = calculateExactAge(fodd, new Date());
-                    if (currentAge > 100) {
-                        ageText = `Född: ${foddSv}`; 
-                    } else {
-                        ageText = `Född: ${foddSv} &nbsp;|&nbsp; Ålder just nu: ${currentAge} år`;
-                    }
-                }
-            } else if (fodelseAr) {
-                ageText = `Född år: ${fodelseAr}`;
-            }
-
-            document.getElementById('modal-age-text').innerHTML = ageText;
-
-            // 2. Loopa matcher
-            // NYTT: Lade till 'totGoals' för domarna
-            let stats = { m: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, nollor: 0, hWin: 0, draw: 0, aWin: 0, totGoals: 0 };
-            let clubs = new Set();
-            let personMatches = [];
-
-            MATCH_DATA.forEach(bm => {
-                if (!bm) return;
-                let hm = parseInt(bm.HM);
-                let b_m = parseInt(bm.BM); 
-                if (isNaN(hm) || isNaN(b_m)) return;
-
-                let hemmalag = bm.Hemmalag ? String(bm.Hemmalag).trim() : "";
-                let bortalag = bm.Bortalag ? String(bm.Bortalag).trim() : "";
-                let matchDate = bm.Datum ? String(bm.Datum).trim() : (String(bm.År) + "-06-15"); 
-                let resStr = `${hm}–${b_m}`; 
-
-                if (mode === 'gk') {
-                    let hGk = bm.Hemmamålvakt ? String(bm.Hemmamålvakt).trim() : "";
-                    let bGk = bm.Bortamålvakt ? String(bm.Bortamålvakt).trim() : "";
-                    if (typeof NAME_ALIASES !== 'undefined') {
-                        if (NAME_ALIASES[hGk]) hGk = NAME_ALIASES[hGk];
-                        if (NAME_ALIASES[bGk]) bGk = NAME_ALIASES[bGk];
-                    }
-                    
-                    let isHome = (hGk === rawName);
-                    let isAway = (bGk === rawName);
-
-                    if (isHome || isAway) {
-                        stats.m++;
-                        let pTeam = isHome ? hemmalag : bortalag;
-                        let oppTeam = isHome ? bortalag : hemmalag;
-                        clubs.add(pTeam);
-
-                        let pGoals = isHome ? hm : b_m;
-                        let oppGoals = isHome ? b_m : hm;
-
-                        if (pGoals > oppGoals) stats.v++;
-                        else if (pGoals < oppGoals) stats.f++;
-                        else stats.o++;
-
-                        stats.gm += pGoals;
-                        stats.im += oppGoals;
-                        if (oppGoals === 0) stats.nollor++;
-
-                        personMatches.push({ dateRaw: matchDate, dateSv: formatDateSv(matchDate), ha: isHome ? '(H)' : '(B)', pTeam: pTeam, opp: oppTeam, res: resStr });
-                    }
-                } else if (mode === 'ref') {
-                    let ref = bm.Domare ? String(bm.Domare).trim() : "";
-                    let ort = bm.Domarort ? String(bm.Domarort).trim() : ""; // Hämtar domarort om den finns
-                    
-                    if (typeof NAME_ALIASES !== 'undefined' && NAME_ALIASES[ref]) ref = NAME_ALIASES[ref];
-                    
-                    if (ref === rawName) {
-                        stats.m++;
-                        stats.totGoals += (hm + b_m); // Summerar alla mål i matchen
-                        
-                        if (ort && ort.toLowerCase() !== "okänd" && ort !== "-") clubs.add(ort); // Spara orten i vår "clubs"-variabel
-
-                        if (hm > b_m) stats.hWin++;
-                        else if (hm < b_m) stats.aWin++;
-                        else stats.draw++;
-
-                        personMatches.push({ dateRaw: matchDate, dateSv: formatDateSv(matchDate), matchStr: `${hemmalag} – ${bortalag}`, res: resStr });
-                    }
-                }
-            });
-
-            // 3. Klubbar/Orter och Tabellrad
-            if (mode === 'gk') {
-                document.getElementById('modal-clubs').innerText = Array.from(clubs).join(", ");
-                document.getElementById('modal-stats-text').innerText = `${stats.m} matcher. ${stats.im} insläppta mål. ${stats.nollor} nollor.`;
-                document.getElementById('modal-tabellrad').innerHTML = `Tabellrad: &nbsp;<span class="tracking-widest font-mono">${stats.m} &nbsp;${stats.v} &nbsp;${stats.o} &nbsp;${stats.f} &nbsp;&nbsp;${stats.gm}–${stats.im}</span>`;
-            } else {
-                // Skriver ut ort om den finns, annars bara "Domare"
-                let ortList = Array.from(clubs).join(", ");
-                document.getElementById('modal-clubs').innerText = ortList ? `Domare från ${ortList}` : "Domare";
-                
-                // Skriver ut det totala antalet mål
-                document.getElementById('modal-stats-text').innerText = `${stats.m} dömda matcher. Totalt ${stats.totGoals} mål i dessa matcher.`;
-                document.getElementById('modal-tabellrad').innerHTML = `Tabellrad (1 X 2): &nbsp;<span class="tracking-widest font-mono">${stats.hWin} &nbsp;${stats.draw} &nbsp;${stats.aWin}</span>`;
-            }
-
-            // 4. Debut och Senaste (med Klubb info)
-            personMatches.sort((a, b) => new Date(a.dateRaw) - new Date(b.dateRaw));
-
-            if (personMatches.length > 0) {
-                let debut = personMatches[0];
-                let latest = personMatches[personMatches.length - 1];
-
-                let debutAgeStr = fodd ? ` (${calculateExactAge(fodd, debut.dateRaw)} år)` : "";
-                let latestAgeStr = fodd ? ` (${calculateExactAge(fodd, latest.dateRaw)} år)` : "";
-
-                if (mode === 'gk') {
-                    document.getElementById('modal-debut-text').innerHTML = `Debut: ${debut.dateSv} för <b>${debut.pTeam}</b> ${debut.ha} mot ${debut.opp} ${debut.res}.${debutAgeStr}`;
-                    document.getElementById('modal-latest-text').innerHTML = `Senaste: ${latest.dateSv} för <b>${latest.pTeam}</b> ${latest.ha} mot ${latest.opp} ${latest.res}.${latestAgeStr}`;
-                } else {
-                    document.getElementById('modal-debut-text').innerHTML = `Debut: ${debut.dateSv}: ${debut.matchStr} ${debut.res}.${debutAgeStr}`;
-                    document.getElementById('modal-latest-text').innerHTML = `Senaste: ${latest.dateSv}: ${latest.matchStr} ${latest.res}.${latestAgeStr}`;
-                }
-            } else {
-                document.getElementById('modal-debut-text').innerHTML = "";
-                document.getElementById('modal-latest-text').innerHTML = "";
-            }
-
-            document.getElementById('person-modal').classList.remove('hidden');
-        }
+        
         // ==========================================
         // MODAL & ÅLDERSMATEMATIK (SUPERETTAN)
         // ==========================================
@@ -4769,6 +7606,10 @@ function updateAnalysisInputLabels() {
 
         // Själva huvudfunktionen som öppnar rutan
         window.openPersonModal = function(rawName, mode) {
+            if (typeof window.closeOtherPersonModals === 'function') {
+                window.closeOtherPersonModals('person-modal');
+            }
+
             let modalEl = document.getElementById('person-modal');
             if (!modalEl) return;
 
@@ -4783,14 +7624,23 @@ function updateAnalysisInputLabels() {
             let nyttNamn = personData.NyttNamn || null; 
             
             // 2. Tvätta namnet BARA för utskriften på skärmen (med 'true' för att behålla årtal)
-            let formattedMainName = typeof window.formatPersonName === 'function' ? window.formatPersonName(rawName, true) : rawName;
-            
-            if (nyttNamn) {
-                let formattedNewName = typeof window.formatPersonName === 'function' ? window.formatPersonName(nyttNamn) : nyttNamn;
-                document.getElementById('modal-name').innerText = `${formattedMainName} (${formattedNewName})`;
-            } else {
-                document.getElementById('modal-name').innerText = formattedMainName;
-            }
+            // 1. Vänd namnet till "Förnamn Efternamn" enbart för utskriften på bildskärmen
+let baseName = typeof window.formatPersonName === 'function' ? window.formatPersonName(rawName) : rawName;
+
+// 2. STÄDHAMMAREN: Tvinga bort (ÅÅÅÅ) för att säkerställa att vi inte får dubbla parenteser
+let cleanName = String(baseName).replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+
+// 3. Om domaren/målvakten har bytt namn, lägg till det nya namnet i texten
+if (nyttNamn) {
+    let formattedNewName = typeof window.formatPersonName === 'function' ? window.formatPersonName(nyttNamn) : nyttNamn;
+    cleanName += ` (${formattedNewName})`;
+}
+
+// 4. Bygg den snygga, konsekventa rubriken med grått födelseår (om det finns)
+let yearBadge = fodelseAr ? ` <span class="text-slate-400 font-normal text-xl">(${fodelseAr})</span>` : "";
+
+// 5. OBS! Ändrat till innerHTML för att kunna rita ut färgen på årtalet
+document.getElementById('modal-name').innerHTML = `${cleanName}${yearBadge}`;
 
             // Åldersberäkning (samma som tidigare)
             let foddSv = fodd ? window.formatDateSv(fodd) : (fodelseAr ? fodelseAr : "");
@@ -4853,7 +7703,9 @@ function updateAnalysisInputLabels() {
 
                         personMatches.push({ 
                             dateRaw: matchDateForSort, 
-                            dateDisplay: matchDateForDisplay, // Ny variabel för utskrift!
+                            dateDisplay: matchDateForDisplay,
+                            homeTeam: hemmalag,
+                            awayTeam: bortalag,
                             matchStr: `${hemmalag} – ${bortalag}`, 
                             res: resStr 
                         });
@@ -4877,9 +7729,22 @@ function updateAnalysisInputLabels() {
                 let debutAgeStr = fodd ? ` (${window.calculateExactAge(fodd, debut.dateRaw)} år)` : "";
                 let latestAgeStr = fodd ? ` (${window.calculateExactAge(fodd, latest.dateRaw)} år)` : "";
 
+                let debutHtml = window.makeModalMatchLink(
+                    debut.dateRaw,
+                    debut.homeTeam,
+                    debut.awayTeam,
+                    `${debut.dateDisplay}: ${debut.matchStr} ${debut.res}.`
+                );
+                let latestHtml = window.makeModalMatchLink(
+                    latest.dateRaw,
+                    latest.homeTeam,
+                    latest.awayTeam,
+                    `${latest.dateDisplay}: ${latest.matchStr} ${latest.res}.`
+                );
+
                 // Använder dateDisplay istället för dateSv för att undvika fejk-datumet
-                document.getElementById('modal-debut-text').innerHTML = `Debut: ${debut.dateDisplay}: ${debut.matchStr} ${debut.res}.${debutAgeStr}`;
-                document.getElementById('modal-latest-text').innerHTML = `Senaste: ${latest.dateDisplay}: ${latest.matchStr} ${latest.res}.${latestAgeStr}`;
+                document.getElementById('modal-debut-text').innerHTML = `Debut: ${debutHtml}${debutAgeStr}`;
+                document.getElementById('modal-latest-text').innerHTML = `Senaste: ${latestHtml}${latestAgeStr}`;
             } else {
                 document.getElementById('modal-debut-text').innerHTML = "";
                 document.getElementById('modal-latest-text').innerHTML = "";
@@ -4888,93 +7753,9142 @@ function updateAnalysisInputLabels() {
             modalEl.classList.remove('hidden');
         };
 
-        // 1. Funktion som letar upp alla unika arenor och fyller rullistan
-// 1. Funktion som letar upp arenor baserat på valt perspektiv
-window.populateArenaDropdown = function() {
-    let perspective = document.getElementById('arena-perspective').value; // 'Arena_Nuvarande', 'Arena_Historisk', eller 'Ort'
-    let arenas = new Set();
-    
-    MATCH_DATA.forEach(m => {
-        let val = m[perspective]; 
-        if (val && val.trim() !== "" && !val.toLowerCase().includes("okänd") && !val.toLowerCase().includes("nan")) {
-            arenas.add(val.trim());
+        function openSameDayModal(dateStr) {
+            const dayObj = window._sameDayCache ? window._sameDayCache[dateStr] : null;
+            if (!dayObj) return;
+
+            document.getElementById('modal-title').innerText = `📅 Speldag ${dayObj.datum} (${dayObj.matches.length} matcher, ${dayObj.totalGoals} mål)`;
+            let html = dayObj.matches.map(m => {
+                let origH = m.Hemmalag_Org || m.Hemmalag;
+                let origB = m.Bortalag_Org || m.Bortalag;
+                let mId = m.Match_ID || m.Matchnr || '';
+                let clickAttr = mId ? `onclick="closeStreakModal(); openMatchDetailsModal('${mId}')"` : '';
+
+                return `
+                    <tr ${clickAttr} class="border-b hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att se matchfakta">
+                        <td class="p-3 text-slate-600">${dayObj.sasong}</td>
+                        <td class="p-3 text-slate-500 text-xs">${m.Omgång || '-'}</td>
+                        <td class="p-3 text-slate-500 text-xs font-mono">${dayObj.datum}</td>
+                        <td class="p-3 text-right font-semibold text-slate-800">${origH}</td>
+                        <td class="p-3 text-center font-mono font-bold bg-slate-50 border-x border-slate-100 text-blue-700">${m.HM} - ${m.BM}</td>
+                        <td class="p-3 font-semibold text-slate-800">${origB}</td>
+                    </tr>`;
+            }).join('');
+
+            document.getElementById('modal-tbody').innerHTML = html;
+            document.getElementById('streak-modal').classList.remove('hidden');
+        }
+
+        function formatSwedishDateLabel(mm, dd) {
+            const months = ['', 'januari', 'februari', 'mars', 'april', 'maj', 'juni', 'juli', 'augusti', 'september', 'oktober', 'november', 'december'];
+            return `${dd} ${months[mm] || mm}`;
+        }
+
+        // Årstidsindelning med halvmånadsbrytning i juni och augusti (lätt att justera)
+        function getSwedishSeasonInfo(mm, dd) {
+            if (mm === 12 || mm <= 3 || (mm === 4 && dd <= 9)) return { icon: '❄️', label: 'Vinter', cls: 'bg-sky-500/20 text-sky-200' };
+            if ((mm === 4 && dd >= 10) || mm === 5 || (mm === 6 && dd <= 5)) return { icon: '🌱', label: 'Vår', cls: 'bg-emerald-500/20 text-emerald-200' };
+            if ((mm === 6 && dd >= 6) || mm === 7 || (mm === 8 && dd <= 15)) return { icon: '☀️', label: 'Sommar', cls: 'bg-amber-500/20 text-amber-200' };
+            return { icon: '🍂', label: 'Höst', cls: 'bg-orange-500/20 text-orange-200' };
+        }
+
+        function closeOnThisDayModal() {
+            document.getElementById('on-this-day-modal')?.classList.add('hidden');
+        }
+
+        // ==========================================
+// GENERELL KPI-MODAL (Dag, Månad, Årtionde, År, Lag)
+// ==========================================
+window.openOnThisDayModal = function(mmdd) {
+    window.openPerspectiveModal('day', mmdd);
+};
+
+window.openPerspectiveModal = function(type, value) {
+    const validMatches = (typeof MATCH_DATA !== 'undefined' ? MATCH_DATA : []).filter(m => m && !m.Annullerad);
+    const monthNames = ['', 'Januari', 'Februari', 'Mars', 'April', 'Maj', 'Juni', 'Juli', 'Augusti', 'September', 'Oktober', 'November', 'December'];
+    const activeMonthFilter = document.getElementById('otd-month-filter')?.value || 'all';
+    const useMonthFilter = (activeMonthFilter !== 'all' && (type === 'decade' || type === 'year' || type === 'team'));
+    const activeMonthName = useMonthFilter ? (monthNames[parseInt(activeMonthFilter, 10)] || activeMonthFilter) : '';
+    let matches = [];
+    let badgeText = '';
+    let badgeCls = 'bg-blue-500/20 text-blue-200 border border-blue-400/30';
+    let modalTitle = '';
+    let listLabel = '';
+    let focusTeam = null;
+
+    const getMatchDateStr = (m) => String(m.Datum || m.Matchdatum || '').trim();
+    const getMatchYear = (m) => {
+        if (typeof extractYear === 'function') return String(extractYear(m.Matchdatum || m.Datum, m.År));
+        return getMatchDateStr(m).substring(0, 4);
+    };
+
+    // 1. FILTRERA MATCHER & SÄTT RUBRIK/BADGE PER PERSPEKTIV
+    if (type === 'day') {
+        const dayObj = window._onThisDayCache ? window._onThisDayCache[value] : null;
+        if (dayObj) {
+            matches = dayObj.matches;
+            const sInfo = getSwedishSeasonInfo(dayObj.mm, dayObj.dd);
+            const dateLabel = formatSwedishDateLabel(dayObj.mm, dayObj.dd);
+            badgeText = `${sInfo.icon} ${sInfo.label}`;
+            badgeCls = sInfo.cls;
+            modalTitle = `På denna dag: ${dateLabel}`;
+            listLabel = `den ${dateLabel}`;
+        } else {
+            matches = validMatches.filter(m => getMatchDateStr(m).slice(5, 10) === value);
+            badgeText = '📆 Datum';
+            modalTitle = `På denna dag: ${value}`;
+            listLabel = `den ${value}`;
+        }
+    } else if (type === 'month') {
+        const mm = String(value).padStart(2, '0');
+        const monthNames = ['', 'Januari', 'Februari', 'Mars', 'April', 'Maj', 'Juni', 'Juli', 'Augusti', 'September', 'Oktober', 'November', 'December'];
+        const mName = monthNames[parseInt(mm, 10)] || mm;
+        matches = validMatches.filter(m => getMatchDateStr(m).slice(5, 7) === mm);
+        badgeText = '🗓️ Månad';
+        badgeCls = 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30';
+        modalTitle = `Månadsfakta: ${mName}`;
+        listLabel = `i ${mName.toLowerCase()}`;
+    } else if (type === 'decade') {
+        const startYr = parseInt(value, 10);
+        matches = validMatches.filter(m => {
+            const y = parseInt(getMatchYear(m), 10);
+            return !isNaN(y) && y >= startYr && y < startYr + 10;
+        });
+        badgeText = '⏳ Årtionde';
+        badgeCls = 'bg-purple-500/20 text-purple-200 border border-purple-400/30';
+        modalTitle = `Årtionde: ${startYr}-talet`;
+        listLabel = `under ${startYr}-talet`;
+    } else if (type === 'year') {
+        const yrStr = String(value).trim();
+        matches = validMatches.filter(m => getMatchYear(m) === yrStr);
+        badgeText = '📅 Kalenderår';
+        badgeCls = 'bg-amber-500/20 text-amber-200 border border-amber-400/30';
+        modalTitle = `Kalenderåret ${yrStr}`;
+        listLabel = `under ${yrStr}`;
+    } else if (type === 'team') {
+        focusTeam = String(value).trim();
+        matches = validMatches.filter(m => m.Hemmalag === focusTeam || m.Bortalag === focusTeam);
+        badgeText = '🛡️ Klubbfakta';
+        badgeCls = 'bg-indigo-500/20 text-indigo-200 border border-indigo-400/30';
+        modalTitle = `${focusTeam} – Historisk översikt`;
+        listLabel = `för ${focusTeam}`;
+    }
+
+    // Applicera överordnat månadsfilter om valt i Almanacka-vyn (gäller Årtionde, År & Lag)
+    if (useMonthFilter) {
+        matches = matches.filter(m => getMatchDateStr(m).slice(5, 7) === activeMonthFilter);
+        modalTitle += ` (${activeMonthName})`;
+        listLabel += ` i ${activeMonthName.toLowerCase()}`;
+    }
+
+    if (!matches || matches.length === 0) return;
+
+    const badgeEl = document.getElementById('otd-season-badge');
+    badgeEl.className = `text-xs font-bold px-2.5 py-1 rounded-full ${badgeCls}`;
+    badgeEl.innerText = badgeText;
+    document.getElementById('otd-modal-title').innerText = modalTitle;
+
+    // 2. BERÄKNA ALLA NYCKELTAL
+    let seasonsSet = new Set();
+    let totalGoals = 0, firstHalfGoals = 0, secondHalfGoals = 0;
+    let scoreCounts = {}, scoreCountsNorm = {}, yearGoals = {}, scorerGoals = {}, uniqueScorers = new Set();
+    let cleanSheets = 0, redCards = 0, totalAtt = 0, attMatches = 0;
+    let teamStats = {}; // { lag: { total: 0, away: 0 } }
+    let topGoalMatch = null;
+
+    // Extra räknare för Lag-perspektivet
+    let tWins = 0, tDraws = 0, tLosses = 0, tGF = 0, tGA = 0, tCS = 0;
+    let oppCounts = {};
+
+    matches.forEach(m => {
+        if (m.Säs !== undefined && m.Säs !== '') seasonsSet.add(String(m.Säs));
+        else {
+            let yFallback = getMatchYear(m);
+            if (yFallback) seasonsSet.add(yFallback);
+        }
+
+        let hm = parseInt(m.HM, 10) || 0;
+        let bm = parseInt(m.BM, 10) || 0;
+        let mGoals = hm + bm;
+        totalGoals += mGoals;
+
+        // Vanligaste resultat (ur lagets perspektiv om focusTeam är satt, annars H-B)
+        let isTeamHome = focusTeam && m.Hemmalag === focusTeam;
+        let resKey = focusTeam ? `${isTeamHome ? hm : bm}–${isTeamHome ? bm : hm}` : `${hm}–${bm}`;
+        scoreCounts[resKey] = (scoreCounts[resKey] || 0) + 1;
+
+        // Sammanslaget resultat (t.ex. 2–1 och 1–2 slås ihop till "2–1")
+        let normKey = `${Math.max(hm, bm)}–${Math.min(hm, bm)}`;
+        scoreCountsNorm[normKey] = (scoreCountsNorm[normKey] || 0) + 1;
+
+        if (focusTeam) {
+            let gf = isTeamHome ? hm : bm;
+            let ga = isTeamHome ? bm : hm;
+            tGF += gf; tGA += ga;
+            if (gf > ga) tWins++;
+            else if (gf < ga) tLosses++;
+            else tDraws++;
+            if (ga === 0) tCS++;
+
+            let opp = isTeamHome ? (m.Bortalag || m.Bortalag_Org) : (m.Hemmalag || m.Hemmalag_Org);
+            if (opp) oppCounts[opp] = (oppCounts[opp] || 0) + 1;
+        }
+
+        // År med flest mål
+        let yr = getMatchYear(m);
+        if (yr) {
+            if (!yearGoals[yr]) yearGoals[yr] = { goals: 0, matches: 0 };
+            yearGoals[yr].goals += focusTeam ? (isTeamHome ? hm : bm) : mGoals;
+            yearGoals[yr].matches += 1;
+        }
+
+        // Målrikaste matchen
+        if (!topGoalMatch || mGoals > topGoalMatch.goals) {
+            topGoalMatch = {
+                goals: mGoals,
+                text: `${m.Hemmalag_Org || m.Hemmalag} – ${m.Bortalag_Org || m.Bortalag} ${hm}–${bm} (${yr})`,
+                matchId: m.Match_ID || m.Matchnr || ''
+            };
+        }
+
+        // Hållna nollor & Utvisningar
+        if (bm === 0) cleanSheets++;
+        if (hm === 0) cleanSheets++;
+        if (Array.isArray(m.Utvisningar)) {
+            if (focusTeam) {
+                redCards += m.Utvisningar.filter(u => u.lag === focusTeam || u.Klubb === focusTeam).length;
+            } else {
+                redCards += m.Utvisningar.length;
+            }
+        }
+
+        // Publik
+        let att = parseInt(String(m.Publik || '').split(' ').join(''), 10);
+        if (!isNaN(att) && att > 0) { totalAtt += att; attMatches++; }
+
+        // Lagstatistik
+        let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+        let bLag = m.Bortalag || m.Bortalag_Org || '';
+        if (hLag) {
+            if (!teamStats[hLag]) teamStats[hLag] = { total: 0, away: 0 };
+            teamStats[hLag].total++;
+        }
+        if (bLag) {
+            if (!teamStats[bLag]) teamStats[bLag] = { total: 0, away: 0 };
+            teamStats[bLag].total++;
+            teamStats[bLag].away++;
+        }
+
+        // Målskyttar & Halvleksfördelning
+        const goals = m.Målskyttar || m.goals || m.Goals || [];
+        if (Array.isArray(goals)) {
+            goals.forEach(g => {
+                // Om Lag-perspektiv: räkna bara lagets egna mål i halvlek & skytteliga
+                if (focusTeam && g.lag && g.lag !== focusTeam) return;
+
+                let rawMin = g.minut ?? g.min ?? g.Minut ?? g.Min ?? g.tid ?? g.Tid ?? g.m ?? '';
+                let s = String(rawMin).replace(/\\.0$/, '').replace("'", "").trim();
+
+                if (s && s !== '-' && s.toLowerCase() !== 'nan') {
+                    if (s.startsWith('45+')) {
+                        firstHalfGoals++;
+                    } else if (/^\\d{1,2}:\\d{2}(:\\d{2})?$/.test(s)) {
+                        let mNum = parseInt(s.split(':')[0], 10);
+                        if (!isNaN(mNum)) {
+                            if (mNum <= 45) firstHalfGoals++;
+                            else secondHalfGoals++;
+                        }
+                    } else {
+                        let baseMin = parseInt(s.split('+')[0], 10);
+                        if (!isNaN(baseMin) && baseMin > 0) {
+                            if (baseMin <= 45) firstHalfGoals++;
+                            else secondHalfGoals++;
+                        }
+                    }
+                }
+
+                let rawS = String(g.skytt || g.Spelare || '').trim();
+                let notLow = String(g.not || '').toLowerCase();
+                if (!rawS || rawS.toLowerCase() === 'okänd' || rawS.toLowerCase().includes('självmål') || notLow.includes('självmål')) return;
+                uniqueScorers.add(rawS);
+                scorerGoals[rawS] = (scorerGoals[rawS] || 0) + 1;
+            });
         }
     });
 
-    let sortedArenas = Array.from(arenas).sort();
-    let dropdown = document.getElementById('arena-dropdown');
-    
-    let defaultText = perspective === "Ort" ? "-- Välj Ort --" : "-- Välj Arena --";
-    
-    if(dropdown) {
-        dropdown.innerHTML = `<option value="ALLA">${defaultText}</option>` + 
-            sortedArenas.map(a => `<option value="${a}">${a}</option>`).join('');
+    // Plocka ut toppvärden
+    let topRes = Object.entries(scoreCounts).sort((a, b) => b[1] - a[1])[0];
+    let topResNorm = Object.entries(scoreCountsNorm).sort((a, b) => b[1] - a[1])[0];
+    let topResSub = topRes
+        ? `${topRes[1]} ggr${topResNorm ? ` · Oavsett H/B: ${topResNorm[0]} (${topResNorm[1]} ggr)` : ''}`
+        : '';
+    let topYear = Object.entries(yearGoals).sort((a, b) => b[1].goals - a[1].goals)[0];
+    let topScorer = Object.entries(scorerGoals).sort((a, b) => b[1] - a[1])[0];
+    let topScorerName = topScorer
+        ? (typeof window.formatPersonName === 'function' ? window.formatPersonName(topScorer[0]) : topScorer[0].split('(')[0].trim())
+        : '-';
+
+    let teamArr = Object.entries(teamStats);
+    let mostMatchesTeam = teamArr.sort((a, b) => b[1].total - a[1].total)[0];
+    let highestAwayTeam = teamArr
+        .filter(([_, st]) => st.total >= 4)
+        .sort((a, b) => (b[1].away / b[1].total) - (a[1].away / a[1].total) || b[1].total - a[1].total)[0];
+    let topOpp = Object.entries(oppCounts).sort((a, b) => b[1] - a[1])[0];
+
+    let halfTotal = firstHalfGoals + secondHalfGoals;
+    let halfText = halfTotal > 0
+        ? `1:a: ${firstHalfGoals} (${Math.round((firstHalfGoals / halfTotal) * 100)}%) · 2:a: ${secondHalfGoals} (${Math.round((secondHalfGoals / halfTotal) * 100)}%)`
+        : 'Saknar minutdata';
+
+    // 3. BYGG FAKTAKORTEN
+    const escJs = (str) => String(str || '').split(String.fromCharCode(92)).join(String.fromCharCode(92, 92)).split("'").join(String.fromCharCode(92) + "'");
+
+    const card = (label, val, sub = '', onClickAction = '') => {
+        const clickCls = onClickAction
+            ? 'cursor-pointer hover:border-blue-400 hover:bg-blue-50/40 hover:shadow transition-all group'
+            : '';
+        const clickAttr = onClickAction ? `onclick="${onClickAction}" title="Klicka för att öppna perspektiv"` : '';
+        const arrow = onClickAction
+            ? `<span class="text-slate-300 group-hover:text-blue-600 transition-colors text-xs font-bold">↗</span>`
+            : '';
+
+        return `
+        <div ${clickAttr} class="bg-white p-3.5 rounded-lg border border-slate-200 shadow-sm ${clickCls}">
+            <div class="flex items-center justify-between gap-1">
+                <div class="text-[11px] font-bold uppercase tracking-wider text-slate-400">${label}</div>
+                ${arrow}
+            </div>
+            <div class="text-base font-extrabold text-slate-800 mt-0.5 ${onClickAction ? 'group-hover:text-blue-700' : ''}">${val}</div>
+            ${sub ? `<div class="text-xs text-slate-500 mt-0.5">${sub}</div>` : ''}
+        </div>`;
+    };
+
+    const topMatchClick = (topGoalMatch && topGoalMatch.matchId)
+        ? `closeOnThisDayModal(); openMatchDetailsModal('${escJs(topGoalMatch.matchId)}')`
+        : '';
+    const topYearClick = topYear
+        ? `openPerspectiveModal('year', '${escJs(topYear[0])}')`
+        : '';
+
+    let gridHTML = '';
+    if (focusTeam) {
+        let winPct = Math.round((tWins / matches.length) * 100);
+        let diff = tGF - tGA;
+        let diffStr = diff > 0 ? `+${diff}` : `${diff}`;
+        const topOppClick = topOpp ? `openPerspectiveModal('team', '${escJs(topOpp[0])}')` : '';
+
+        gridHTML = `
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                ${card('Säsonger', `${seasonsSet.size} st`)}
+                ${card('Matcher', `${matches.length} st`)}
+                ${card('Facit (V–O–F)', `${tWins}–${tDraws}–${tLosses}`, `Vinstandel: ${winPct}%`)}
+                ${card('Målskillnad', `${tGF}–${tGA}`, `Diff: ${diffStr} (${(tGF / matches.length).toFixed(2)} mål/m)`)}
+                ${card('Halvleksfördelning', halfTotal > 0 ? `${firstHalfGoals} / ${secondHalfGoals}` : '-', halfText)}
+                ${card('Vanligaste resultat', topRes ? topRes[0] : '-', topResSub)}
+                ${card('Målrikaste år (egna)', topYear ? topYear[0] : '-', topYear ? `${topYear[1].goals} mål (${topYear[1].matches} matcher)` : '', topYearClick)}
+                ${card('Unika målskyttar', `${uniqueScorers.size} st`)}
+                ${card('Främsta målskytt', topScorer ? topScorerName : '-', topScorer ? `${topScorer[1]} mål` : '')}
+                ${card('Målrikaste matchen', topGoalMatch ? `${topGoalMatch.goals} mål` : '-', topGoalMatch ? topGoalMatch.text : '', topMatchClick)}
+                ${card('Hållna nollor', `${tCS} st`, `${Math.round((tCS / matches.length) * 100)}% av matcherna`)}
+                ${card('Unika motståndare', `${Object.keys(oppCounts).length} lag`)}
+                ${card('Vanligaste motståndare', topOpp ? topOpp[0] : '-', topOpp ? `${topOpp[1]} möten` : '', topOppClick)}
+                ${card('Utvisningar (egna)', `${redCards} st`)}
+                ${card('Total publik', totalAtt > 0 ? totalAtt.toLocaleString('sv-SE') : '-', attMatches > 0 ? `${attMatches} matcher med publik` : '')}
+                ${card('Publiksnitt', attMatches > 0 ? Math.round(totalAtt / attMatches).toLocaleString('sv-SE') : '-', 'Per match med publik')}
+            </div>`;
+    } else {
+        const mostTeamClick = mostMatchesTeam ? `openPerspectiveModal('team', '${escJs(mostMatchesTeam[0])}')` : '';
+        const awayTeamClick = highestAwayTeam ? `openPerspectiveModal('team', '${escJs(highestAwayTeam[0])}')` : '';
+
+        gridHTML = `
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                ${card('Säsonger', `${seasonsSet.size} st`)}
+                ${card('Matcher', `${matches.length} st`)}
+                ${card('Totalt mål', `${totalGoals} mål`, `Snitt: ${(totalGoals / matches.length).toFixed(2)} / match`)}
+                ${card('Halvleksfördelning', halfTotal > 0 ? `${firstHalfGoals} / ${secondHalfGoals}` : '-', halfText)}
+                ${card('Vanligaste resultat', topRes ? topRes[0] : '-', topResSub)}
+                ${card('År med flest mål', topYear ? topYear[0] : '-', topYear ? `${topYear[1].goals} mål (${topYear[1].matches} matcher)` : '', topYearClick)}
+                ${card('Unika målskyttar', `${uniqueScorers.size} st`)}
+                ${card('Flest mål (spelare)', topScorer ? topScorerName : '-', topScorer ? `${topScorer[1]} mål` : '')}
+                ${card('Målrikaste matchen', topGoalMatch ? `${topGoalMatch.goals} mål` : '-', topGoalMatch ? topGoalMatch.text : '', topMatchClick)}
+                ${card('Hållna nollor', `${cleanSheets} st`, `${Math.round((cleanSheets / (matches.length * 2)) * 100)}% av lagen`)}
+                ${card('Unika lag', `${teamArr.length} lag`)}
+                ${card('Flest matcher (lag)', mostMatchesTeam ? mostMatchesTeam[0] : '-', mostMatchesTeam ? `${mostMatchesTeam[1].total} matcher` : '', mostTeamClick)}
+                ${card('Högst bortaandel (4+ m)', highestAwayTeam ? highestAwayTeam[0] : 'Inget lag (4+)', highestAwayTeam ? `${Math.round((highestAwayTeam[1].away / highestAwayTeam[1].total) * 100)}% borta (${highestAwayTeam[1].away}/${highestAwayTeam[1].total})` : '', awayTeamClick)}
+                ${card('Utvisningar', `${redCards} st`)}
+                ${card('Total publik', totalAtt > 0 ? totalAtt.toLocaleString('sv-SE') : '-', attMatches > 0 ? `${attMatches} matcher med publik` : '')}
+                ${card('Publiksnitt', attMatches > 0 ? Math.round(totalAtt / attMatches).toLocaleString('sv-SE') : '-', 'Per match med publik')}
+            </div>`;
     }
-    
-    // Rensa tabellen när man byter perspektiv
-    window.renderArenaRecords();
+
+    // 4. BYGG KLICKBAR MATCHLISTA (Nyast först, max 150 rader för snabb rendering)
+    const MAX_ROWS = 150;
+    let sortedMatches = [...matches].sort((a, b) => getMatchDateStr(b).localeCompare(getMatchDateStr(a)));
+    let displayMatches = sortedMatches.slice(0, MAX_ROWS);
+
+    let matchRows = displayMatches.map(m => {
+        let yr = getMatchYear(m);
+        let mId = m.Match_ID || m.Matchnr || '';
+        let clickAttr = mId ? `onclick="closeOnThisDayModal(); openMatchDetailsModal('${mId}')"` : '';
+        return `
+            <tr ${clickAttr} class="border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors">
+                <td class="px-3 py-2 font-mono text-xs text-slate-500">${yr}</td>
+                <td class="px-3 py-2 text-right font-semibold text-slate-800">${m.Hemmalag_Org || m.Hemmalag}</td>
+                <td class="px-3 py-2 text-center font-mono font-bold text-blue-700 bg-slate-50">${m.HM}–${m.BM}</td>
+                <td class="px-3 py-2 font-semibold text-slate-800">${m.Bortalag_Org || m.Bortalag}</td>
+            </tr>`;
+    }).join('');
+
+    let listHeaderText = matches.length > MAX_ROWS
+        ? `Senaste ${MAX_ROWS} av ${matches.length} matcher ${listLabel} (klicka för matchfakta)`
+        : `Alla ${matches.length} matcher ${listLabel} (klicka för matchfakta)`;
+
+    let listHTML = `
+        <div class="bg-white rounded-lg border border-slate-200 overflow-hidden">
+            <div class="px-4 py-2.5 bg-slate-100 border-b border-slate-200 text-xs font-bold uppercase text-slate-600">
+                ${listHeaderText}
+            </div>
+            <table class="w-full text-sm">
+                <tbody>${matchRows}</tbody>
+            </table>
+        </div>`;
+
+    const modalBody = document.getElementById('otd-modal-body');
+    modalBody.innerHTML = gridHTML + listHTML;
+    document.getElementById('on-this-day-modal').classList.remove('hidden');
+    modalBody.scrollTop = 0;
+};
+window.getPerspectiveQuickBarHTML = function() {
+    const selectedMonth = document.getElementById('otd-month-filter')?.value || 'all';
+    const monthNames = ['', 'Januari', 'Februari', 'Mars', 'April', 'Maj', 'Juni', 'Juli', 'Augusti', 'September', 'Oktober', 'November', 'December'];
+    const mName = selectedMonth !== 'all' ? (monthNames[parseInt(selectedMonth, 10)] || selectedMonth) : '';
+
+    const filterBadge = mName
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+               🗓️ Aktivt månadsfilter: ${mName} (gäller Årtionde, År & Lag)
+           </span>`
+        : `<p class="text-xs text-slate-500">Öppna samma KPI-kort för en hel månad, ett årtionde, ett kalenderår eller ett lag.</p>`;
+
+    return `
+    <div class="bg-white p-4 rounded-lg shadow-sm border border-slate-200 mb-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <h3 class="text-sm font-bold text-slate-800">🔎 Nyckelkort per perspektiv</h3>
+            ${filterBadge}
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <select id="persp-month" onchange="if(this.value){ openPerspectiveModal('month', this.value); this.value=''; }"
+                class="w-full border border-slate-300 rounded-md p-2 text-sm bg-slate-50 focus:ring-blue-500">
+                <option value="">🗓️ Välj månad...</option>
+                <option value="01">Januari</option>
+                <option value="02">Februari</option>
+                <option value="03">Mars</option>
+                <option value="04">April</option>
+                <option value="05">Maj</option>
+                <option value="06">Juni</option>
+                <option value="07">Juli</option>
+                <option value="08">Augusti</option>
+                <option value="09">September</option>
+                <option value="10">Oktober</option>
+                <option value="11">November</option>
+                <option value="12">December</option>
+            </select>
+
+            <select id="persp-decade" onchange="if(this.value){ openPerspectiveModal('decade', this.value); this.value=''; }"
+                class="w-full border border-slate-300 rounded-md p-2 text-sm bg-slate-50 focus:ring-blue-500">
+                <option value="">⏳ Välj årtionde${mName ? ` (${mName})` : ''}...</option>
+            </select>
+
+            <select id="persp-year" onchange="if(this.value){ openPerspectiveModal('year', this.value); this.value=''; }"
+                class="w-full border border-slate-300 rounded-md p-2 text-sm bg-slate-50 focus:ring-blue-500">
+                <option value="">📅 Välj kalenderår${mName ? ` (${mName})` : ''}...</option>
+            </select>
+
+            <select id="persp-team" onchange="if(this.value){ openPerspectiveModal('team', this.value); this.value=''; }"
+                class="w-full border border-slate-300 rounded-md p-2 text-sm bg-slate-50 focus:ring-blue-500">
+                <option value="">🛡️ Välj lag${mName ? ` (${mName})` : ''}...</option>
+            </select>
+        </div>
+    </div>`;
 };
 
-// 2. Huvudfunktionen som räknar ut lagens facit och målskillnad
-window.renderArenaRecords = function() {
-    let perspective = document.getElementById('arena-perspective').value;
-    let selectedArena = document.getElementById('arena-dropdown').value;
-    
-    let thead = document.getElementById('arena-record-thead');
-    let tbody = document.getElementById('arena-record-tbody');
-    
-    if (!selectedArena || selectedArena === "ALLA") {
-        thead.innerHTML = "";
-        let msg = perspective === "Ort" ? "Välj en ort i listan ovan." : "Välj en arena i listan ovan.";
-        tbody.innerHTML = `<tr><td colspan="5" class="text-center p-8 text-slate-500 font-semibold">${msg}</td></tr>`;
-        return;
+window.populatePerspectiveSelectors = function() {
+    if (typeof MATCH_DATA === 'undefined' || !Array.isArray(MATCH_DATA)) return;
+
+    const selectedMonth = document.getElementById('otd-month-filter')?.value || 'all';
+    const yearsSet = new Set();
+    const decadesSet = new Set();
+    const teamsSet = new Set();
+
+    MATCH_DATA.forEach(m => {
+        if (!m || m.Annullerad) return;
+        const dStr = String(m.Datum || m.Matchdatum || '').trim();
+        if (selectedMonth !== 'all' && dStr.slice(5, 7) !== selectedMonth) return;
+
+        const yrStr = typeof extractYear === 'function'
+            ? String(extractYear(m.Matchdatum || m.Datum, m.År))
+            : dStr.substring(0, 4);
+        const yr = parseInt(yrStr, 10);
+        if (!isNaN(yr) && yr > 1900) {
+            yearsSet.add(yr);
+            decadesSet.add(Math.floor(yr / 10) * 10);
+        }
+        if (m.Hemmalag) teamsSet.add(m.Hemmalag);
+        if (m.Bortalag) teamsSet.add(m.Bortalag);
+    });
+
+    const decSel = document.getElementById('persp-decade');
+    if (decSel) {
+        decSel.length = 1; // Rensa gamla val innan nya fylls på
+        Array.from(decadesSet).sort((a, b) => b - a).forEach(d => decSel.add(new Option(`${d}-talet`, d)));
     }
-    // --- NYTT: Upptäck och visa inblandade historiska arenanamn ---
-    let aliasesInfo = document.getElementById('arena-aliases-info');
-    if (aliasesInfo) {
-        aliasesInfo.classList.add('hidden'); // Dölj som standard
-        
-        // Vi kollar bara historik när man tittar på "Nuvarande" eller "Ort"
-        if (perspective === 'Arena_Nuvarande' || perspective === 'Ort') {
-            let usedNames = new Set();
-            
-            // Scanna igenom data för att hitta alla unika historiska namn för just detta urval
-            MATCH_DATA.forEach(m => {
-                if (m.Annullerad) return;
-                if (m[perspective] && m[perspective].trim() === selectedArena && m.Arena_Historisk) {
-                    usedNames.add(m.Arena_Historisk);
+
+    const yrSel = document.getElementById('persp-year');
+    if (yrSel) {
+        yrSel.length = 1;
+        Array.from(yearsSet).sort((a, b) => b - a).forEach(y => yrSel.add(new Option(String(y), String(y))));
+    }
+
+    const teamSel = document.getElementById('persp-team');
+    if (teamSel) {
+        teamSel.length = 1;
+        Array.from(teamsSet).sort((a, b) => a.localeCompare(b, 'sv')).forEach(t => teamSel.add(new Option(t, t)));
+    }
+};
+
+        function setOtdSort(sortKey) {
+            window._otdSort = sortKey;
+            renderEventRecords();
+        }
+
+        function setLastRoundMode(mode) {
+            window._lastRoundMode = mode;
+            renderEventRecords();
+        }
+
+        function closeMarathonTeamModal() {
+            document.getElementById('marathon-team-modal')?.classList.add('hidden');
+        }
+
+        function openMarathonTeamModal(teamName) {
+            if (!teamName || !Array.isArray(MATCH_DATA)) return;
+
+            // 1. Samla alla giltiga matcher kronologiskt
+            const validMatches = MATCH_DATA
+                .filter(m => m && !(m.Annullerad && !window.forceIncludeAnnulled))
+                .map(m => ({
+                    m,
+                    datum: String(m.Datum || m.Matchdatum || '').substring(0, 10),
+                    sasong: typeof getSeasonName === 'function' ? getSeasonName(m.Säs || m.Säsong) : String(m.Säsong || m.År || ''),
+                    hm: parseInt(m.HM, 10),
+                    bm: parseInt(m.BM, 10)
+                }))
+                .filter(x => x.datum.length >= 10 && !isNaN(x.hm) && !isNaN(x.bm))
+                .sort((a, b) => a.datum.localeCompare(b.datum));
+
+            // 2. Bygg komplett tabell för varje säsong i kronologisk ordning
+            const seasonOrder = [];
+            const seasonTables = {}; // { sasong: { lag: { lag, m, v, o, f, gm, im, p } } }
+            const teamSeasonScorers = {}; // { sasong: { skytt: antalMål } }
+
+            validMatches.forEach(({ m, datum, sasong, hm, bm }) => {
+                if (!seasonTables[sasong]) {
+                    seasonTables[sasong] = {};
+                    seasonOrder.push(sasong);
+                }
+
+                let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                let bLag = m.Bortalag || m.Bortalag_Org || '';
+                let yr = parseInt(datum.substring(0, 4), 10) || 2000;
+                let winPts = yr >= 1990 ? 3 : 2;
+
+                [hLag, bLag].forEach(lag => {
+                    if (!lag) return;
+                    if (!seasonTables[sasong][lag]) {
+                        seasonTables[sasong][lag] = { lag, m: 0, v: 0, o: 0, f: 0, gm: 0, im: 0, p: 0 };
+                    }
+                });
+
+                if (hLag && bLag) {
+                    let h = seasonTables[sasong][hLag];
+                    let b = seasonTables[sasong][bLag];
+                    h.m++; b.m++;
+                    h.gm += hm; h.im += bm;
+                    b.gm += bm; b.im += hm;
+
+                    if (hm > bm) { h.v++; h.p += winPts; b.f++; }
+                    else if (bm > hm) { b.v++; b.p += winPts; h.f++; }
+                    else { h.o++; b.o++; h.p += 1; b.p += 1; }
+                }
+
+                // Samla målskyttar om det valda laget spelar i matchen
+                if (hLag === teamName || bLag === teamName) {
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (Array.isArray(goals)) {
+                        if (!teamSeasonScorers[sasong]) teamSeasonScorers[sasong] = {};
+                        goals.forEach(g => {
+                            let gLag = g.lag || g.Lag || '';
+                            if (gLag === 'H') gLag = hLag;
+                            if (gLag === 'B') gLag = bLag;
+                            if (gLag !== teamName) return;
+
+                            let rawS = String(g.skytt || g.Spelare || '').trim();
+                            let notLow = String(g.not || '').toLowerCase();
+                            if (!rawS || rawS.toLowerCase() === 'okänd' || rawS.toLowerCase().includes('självmål') || notLow.includes('självmål')) return;
+
+                            let cleanS = typeof window.formatPersonName === 'function'
+                                ? window.formatPersonName(rawS)
+                                : rawS.split('(')[0].trim();
+                            cleanS = cleanS.replace(/\\(\\s*\\)/g, '').trim();
+
+                            if (cleanS) {
+                                teamSeasonScorers[sasong][cleanS] = (teamSeasonScorers[sasong][cleanS] || 0) + 1;
+                            }
+                        });
+                    }
                 }
             });
 
-            // Om arenan/orten har fler än ett unikt namn i databasen, visa varningen!
-            if (usedNames.size > 1) {
-                let prefix = perspective === 'Ort' ? 'Denna ort' : 'Denna arena';
-                aliasesInfo.innerHTML = `
-                    <div class="flex items-start gap-2">
-                        <span class="text-blue-600 font-black text-lg leading-none">💡</span>
-                        <div>
-                            <span class="font-bold text-blue-900">Sammanslagen data:</span> ${prefix} inkluderar resultat från följande historiska arenanamn i databasen: 
-                            <span class="font-semibold text-blue-700">${Array.from(usedNames).join(', ')}</span>.
+            // 3. Gå igenom alla säsonger kronologiskt för total säsong #, svit & degradering
+            let totalSeasonNum = 0;
+            let currentStreak = 0;
+            let longestStreak = 0;
+            let bestPos = 999;
+            const teamRows = [];
+
+            seasonOrder.forEach((sas, sIdx) => {
+                const tblObj = seasonTables[sas];
+                if (!tblObj[teamName]) {
+                    currentStreak = 0; // Laget spelade inte denna säsong -> nollställ svit
+                    return;
+                }
+
+                totalSeasonNum++;
+                currentStreak++;
+                if (currentStreak > longestStreak) longestStreak = currentStreak;
+
+                // Sortera säsongstabellen för att få fram placering
+                const sortedTbl = Object.values(tblObj).sort((a, b) =>
+                    b.p - a.p || (b.gm - b.im) - (a.gm - a.im) || b.gm - a.gm || a.lag.localeCompare(b.lag)
+                );
+                const pos = sortedTbl.findIndex(x => x.lag === teamName) + 1;
+                if (pos > 0 && pos < bestPos) bestPos = pos;
+
+                // Kolla om laget degraderades (saknas nästa säsong + undre halvan)
+                const nextSas = seasonOrder[sIdx + 1];
+                const isRelegated = Boolean(
+                    nextSas &&
+                    !seasonTables[nextSas][teamName] &&
+                    pos > Math.floor(sortedTbl.length / 2)
+                );
+
+                // Kolla om laget flyttades upp (2:a plats direkt, eller 3:a som vann kvalet)
+                const isPromoted = Boolean(
+                    pos === 2 ||
+                    (pos === 3 && nextSas && !seasonTables[nextSas][teamName])
+                );
+
+                const stats = tblObj[teamName];
+
+                // Hitta lagets bästa målskytt denna säsong (hanterar delad förstaplats)
+                let scorerTxt = '<span class="text-slate-400 italic">Uppgift saknas</span>';
+                const scorersObj = teamSeasonScorers[sas] || {};
+                const scorerEntries = Object.entries(scorersObj).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+                if (scorerEntries.length > 0) {
+                    const maxG = scorerEntries[0][1];
+                    const topNames = scorerEntries.filter(e => e[1] === maxG).map(e => e[0]);
+                    scorerTxt = `<span class="font-semibold text-slate-800">${topNames.join(', ')}</span> <span class="text-indigo-700 font-bold">(${maxG})</span>`;
+                }
+
+                teamRows.push({
+                    sasong: sas,
+                    totalSeasonNum,
+                    streakNum: currentStreak,
+                    pos,
+                    isRelegated,
+                    isPromoted,
+                    ...stats,
+                    diff: stats.gm - stats.im,
+                    scorerTxt
+                });
+            });
+
+            // Visa nyaste säsongen överst
+            teamRows.reverse();
+
+            // 4. Fyll rubrik och tabell i modalen
+            document.getElementById('mtm-modal-title').innerText = `📊 ${teamName} – Säsong för säsong`;
+            document.getElementById('mtm-modal-subtitle').innerText =
+                `${totalSeasonNum} säsonger totalt · Längsta svit i rad: ${longestStreak} säsonger · Bästa placering: ${bestPos < 999 ? bestPos + ':a' : '-'}`;
+
+            const rowsHTML = teamRows.map((r, idx) => {
+                let posBadge = `<span class="font-bold text-slate-700">${r.pos}</span>`;
+                if (r.pos === 1) {
+                    posBadge = `<span class="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-black" title="Seriesegrare & uppflyttad">🥇 1</span>`;
+                } else if (r.isPromoted) {
+                    let pTitle = r.pos === 2 ? 'Direktuppflyttad till Allsvenskan' : 'Uppflyttad till Allsvenskan efter kval';
+                    posBadge = `<span class="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-black" title="${pTitle}">⬆️ ${r.pos}</span>`;
+                } else if (r.isRelegated) {
+                    posBadge = `<span class="inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-black" title="Degraderad efter denna säsong">⬇️ ${r.pos}</span>`;
+                }
+
+                let rowBg = r.isRelegated
+                    ? 'bg-rose-50/80 hover:bg-rose-100/70'
+                    : (r.pos === 1 || r.isPromoted)
+                        ? 'bg-emerald-50/70 hover:bg-emerald-100/70'
+                        : (idx % 2 === 0 ? 'bg-white hover:bg-blue-50/50' : 'bg-slate-50 hover:bg-blue-50/50');
+
+                let diffSign = r.diff > 0 ? `+${r.diff}` : `${r.diff}`;
+
+                return `
+                    <tr class="${rowBg} border-b border-slate-100 transition-colors">
+                        <td class="px-3 py-2.5 font-bold text-slate-800 whitespace-nowrap">${r.sasong}</td>
+                        <td class="px-3 py-2.5 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/30">${r.totalSeasonNum}</td>
+                        <td class="px-3 py-2.5 text-center font-mono text-xs font-bold text-emerald-700 bg-emerald-50/30">${r.streakNum}</td>
+                        <td class="px-3 py-2.5 text-center">${posBadge}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${r.m}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${r.v}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${r.o}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${r.f}</td>
+                        <td class="px-3 py-2.5 text-center font-mono text-xs text-slate-700 whitespace-nowrap">${r.gm}–${r.im}</td>
+                        <td class="px-3 py-2.5 text-center font-mono text-xs text-slate-500">${diffSign}</td>
+                        <td class="px-3 py-2.5 text-center font-black text-slate-900">${r.p}</td>
+                        <td class="px-3 py-2.5 text-left text-xs">${r.scorerTxt}</td>
+                    </tr>`;
+            }).join('');
+
+            const tableHTML = `
+                <div class="bg-white rounded-lg border border-slate-200 overflow-x-auto shadow-sm">
+                    <table class="w-full text-sm">
+                        <thead class="bg-slate-800 text-white text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="px-3 py-3 text-left">Säsong</th>
+                                <th class="px-3 py-3 text-center bg-indigo-700" title="Lagets totala antal säsonger i serien t.o.m. denna säsong">Säs #</th>
+                                <th class="px-3 py-3 text-center bg-emerald-700" title="Antal säsonger i rad i pågående svit">Svit</th>
+                                <th class="px-3 py-3 text-center">Plac</th>
+                                <th class="px-3 py-3 text-center">M</th>
+                                <th class="px-3 py-3 text-center">V</th>
+                                <th class="px-3 py-3 text-center">O</th>
+                                <th class="px-3 py-3 text-center">F</th>
+                                <th class="px-3 py-3 text-center">GM–IM</th>
+                                <th class="px-3 py-3 text-center">+/-</th>
+                                <th class="px-3 py-3 text-center">P</th>
+                                <th class="px-3 py-3 text-left">Bästa målskytt</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rowsHTML}</tbody>
+                    </table>
+                </div>`;
+
+            const modalBody = document.getElementById('mtm-modal-body');
+            modalBody.innerHTML = tableHTML;
+            document.getElementById('marathon-team-modal').classList.remove('hidden');
+            modalBody.scrollTop = 0;
+        }
+
+        // ==========================================
+        // MODAL 2: MATCHINSPEKTÖR (Åldersrekord)
+        // ==========================================
+        window.closeInspectorModal = function() {
+            let m = document.getElementById('inspector-modal');
+            if (m) m.classList.add('hidden');
+        };
+
+        window.openAgeMatchModal = function(matchId, personName, ageText, recordTitle, role = 'ref') {
+            if (!matchId) return;
+            let match = MATCH_DATA.find(m => String(m.Match_ID) === String(matchId) || String(m.Matchnr) === String(matchId));
+            if (!match) return;
+
+            let formName = typeof window.formatPersonName === 'function' ? window.formatPersonName(personName) : personName;
+            
+            // Identifiera Ort (för domare)
+            let subInfo = "";
+            let ort = match.Domarort || match.Domare_Ort || match.Ort_Domare;
+            subInfo = (ort && !String(ort).toLowerCase().includes('okänd')) ? String(ort).trim() : 'Domare';
+
+            let dateStr = match.Matchdatum ? String(match.Matchdatum).substring(0, 10) : (match.Datum ? String(match.Datum).substring(0, 10) : '');
+
+            // --- HISTORISK SPELPLATS ---
+            const cleanStr = val => (val && typeof val === 'string' && !['nan', 'okänd', 'null', 'undefined'].includes(val.trim().toLowerCase())) ? val.trim() : null;
+            let histName = cleanStr(match.Arena_Historisk);
+            let currName = cleanStr(match.Arena_Nuvarande);
+            let origName = cleanStr(match.Spelplats) || cleanStr(match.Arena);
+            let ortName  = cleanStr(match.Ort);
+
+            let primaryArena = histName || origName || currName || ortName || 'Uppgift saknas';
+            let arenaHtml = primaryArena;
+            if (currName && primaryArena.toLowerCase() !== currName.toLowerCase() && primaryArena !== 'Uppgift saknas') {
+                arenaHtml += ` <span class="text-xs text-slate-400 font-normal">(i dag: ${currName})</span>`;
+            } else if (!currName && ortName && primaryArena.toLowerCase() !== ortName.toLowerCase()) {
+                arenaHtml += ` <span class="text-xs text-slate-400 font-normal">(${ortName})</span>`;
+            }
+
+            // --- DOMARFORMATERING ---
+            let domarStr = match.Domare ? String(match.Domare).trim() : '';
+            let formateradDomare = 'Uppgift saknas';
+            if (domarStr && !domarStr.toLowerCase().includes('uppgift saknas') && !domarStr.toLowerCase().includes('okänd')) {
+                if (domarStr.includes(',')) {
+                    let parts = domarStr.split(',');
+                    formateradDomare = `${parts.slice(1).join(' ').trim()} ${parts[0].trim()}`;
+                } else {
+                    formateradDomare = domarStr;
+                }
+                let domarOrt = match.Domarort || match.Domare_Ort || match.Ort_Domare;
+                if (domarOrt && String(domarOrt).trim() !== '' && !String(domarOrt).toLowerCase().includes('nan')) {
+                    formateradDomare += ` (${String(domarOrt).trim()})`;
+                }
+            }
+
+            // --- HEADERS FÖR ÅLDERSREKORD ---
+            document.getElementById('inspector-title').innerText = formName;
+            document.getElementById('inspector-subtitle').innerHTML = `
+                <div class="text-sm font-bold text-amber-400 mt-1">${recordTitle}: ${ageText}</div>
+                <div class="text-xs font-semibold text-slate-300 mt-1">${subInfo ? subInfo + ' &bull; ' : ''}${dateStr}</div>
+            `;
+            
+            // --- PUBLIKHANTERING (Covid-19 fix) ---
+            let matchYearStr = String(match.År || match.Säsong || (dateStr ? dateStr.substring(0,4) : ''));
+            let rawPublik = match.Publik;
+            let publikText = 'Uppgift saknas';
+            
+            // Kolla om vi har en riktig publiksiffra (som inte är 0 eller saknas)
+            if (rawPublik && String(rawPublik).trim() !== '' && String(rawPublik).trim() !== '0' && !String(rawPublik).toLowerCase().includes('uppgift saknas')) {
+                publikText = rawPublik;
+            } 
+            // Om det är tomt/noll och året är 2020 eller 2021
+            else if (matchYearStr === '2020' || matchYearStr === '2021') {
+                publikText = '0 <span class="text-xs font-normal text-slate-500">(Spelades utan publik p.g.a. Covid-19)</span>';
+            }
+
+            let html = `
+                <div class="bg-slate-50 border border-slate-200 rounded-lg p-5 text-center shadow-sm mb-4">
+                    <div class="flex justify-between items-center">
+                        <div class="text-xl font-bold text-slate-800 w-2/5 text-right pr-4">${match.Hemmalag}</div>
+                        <div class="text-3xl font-black text-slate-700 bg-white rounded px-4 py-2 border border-slate-200 shadow-inner">${match.HM} – ${match.BM}</div>
+                        <div class="text-xl font-bold text-slate-800 w-2/5 text-left pl-4">${match.Bortalag}</div>
+                    </div>
+                    <div class="text-sm font-semibold text-slate-500 mt-4">Halvtid: ${match.HMF !== undefined ? match.HMF : 0} – ${match.BMF !== undefined ? match.BMF : 0}</div>
+                </div>
+                <div class="text-sm text-slate-700 space-y-2 border-t border-slate-100 pt-4">
+                    <p><span class="font-bold text-slate-900">Spelplats:</span> ${arenaHtml}</p>
+                    <p><span class="font-bold text-slate-900">Publik:</span> ${publikText}</p>
+                    <p><span class="font-bold text-slate-900">Domare:</span> ${formateradDomare}</p>
+                </div>
+            `;
+            
+            document.getElementById('inspector-content').innerHTML = html;
+            document.getElementById('inspector-modal').classList.remove('hidden');
+        };
+
+window.closeOtherPersonModals = function(keepId) {
+    ['person-modal', 'scorer-modal', 'ts-match-modal', 'scorer-season-modal'].forEach(id => {
+        if (id !== keepId) {
+            const el = document.getElementById(id);
+            if (el) el.classList.add('hidden');
+        }
+    });
+};
+        
+window._modalMatchRefs = [];
+
+window.openModalMatchRef = function(refIdx) {
+    const ref = window._modalMatchRefs[refIdx];
+    if (!ref || typeof MATCH_DATA === 'undefined') return;
+
+    const targetDate = String(ref.dateRaw || '').trim().substring(0, 10);
+    const tA = String(ref.teamA || '').trim().toLowerCase();
+    const tB = String(ref.teamB || '').trim().toLowerCase();
+
+    const getMatchDate = (m) => m.Datum
+        ? String(m.Datum).trim().substring(0, 10)
+        : (m.Matchdatum ? String(m.Matchdatum).trim().substring(0, 10) : (String(m.År || '') + '-06-15'));
+
+    // 1. Exakt träff på datum + båda lagen
+    let match = MATCH_DATA.find(m => {
+        if (!m || getMatchDate(m) !== targetDate) return false;
+        const h = String(m.Hemmalag || '').trim().toLowerCase();
+        const b = String(m.Bortalag || '').trim().toLowerCase();
+        return (h === tA && b === tB) || (h === tB && b === tA);
+    });
+
+    // 2. Fallback: datum + minst ett av lagen (ett lag spelar bara en match per datum)
+    if (!match) {
+        match = MATCH_DATA.find(m => {
+            if (!m || getMatchDate(m) !== targetDate) return false;
+            const h = String(m.Hemmalag || '').trim().toLowerCase();
+            const b = String(m.Bortalag || '').trim().toLowerCase();
+            return (tA && (h === tA || b === tA)) || (tB && (h === tB || b === tB));
+        });
+    }
+
+    if (!match) {
+        console.warn('Hittade ingen match i MATCH_DATA för:', ref);
+        return;
+    }
+
+    const matchId = (match.Match_ID !== undefined && match.Match_ID !== null && String(match.Match_ID).trim() !== '')
+        ? match.Match_ID
+        : match.Matchnr;
+
+    if (matchId !== undefined && matchId !== null && typeof window.openMatchDetailsModal === 'function') {
+        window.openMatchDetailsModal(matchId);
+    } else {
+        console.warn('Matchen saknar Match_ID och Matchnr:', match);
+    }
+};
+
+window.makeModalMatchLink = function(dateRaw, teamA, teamB, innerHtml) {
+    const refIdx = window._modalMatchRefs.length;
+    window._modalMatchRefs.push({ dateRaw, teamA, teamB });
+    return `<span onclick="window.openModalMatchRef(${refIdx})" class="cursor-pointer hover:text-blue-700 hover:underline decoration-blue-400 underline-offset-2 transition-colors" title="Klicka för att se matchdetaljer">${innerHtml}</span>`;
+};
+
+        // ==========================================
+// MODAL 3: ALLMÄN MATCHINSPEKTÖR (Superettan - Utan HT/Målvakter)
+// ==========================================
+window.openMatchDetailsModal = function(matchId) {
+    if (!matchId) return;
+    
+    // 1. Hitta matchen i databasen
+    let match = MATCH_DATA.find(m => String(m.Match_ID) === String(matchId) || String(m.Matchnr) === String(matchId));
+    if (!match) return;
+
+    // NYTT: Funktion för att tvätta bort interna id:n (ex "David 1 Andersson" -> "David Andersson") enbart för utskrift
+    const cleanDisplayName = (nameStr) => {
+        if (!nameStr) return '';
+        return String(nameStr).replace(/\\s+\\d+\\s+/g, " ").replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+    };
+
+    // 2. Säsong (i klartext!) & Omgång
+    let rawSeason = match.Säsong || match.Säs || match.År;
+    let seasonStr = (typeof getSeasonName === 'function') ? getSeasonName(rawSeason) : (rawSeason || 'Okänd säsong');
+    
+    let roundStr = match.Omgång ? `OMGÅNG ${match.Omgång}` : 'SERIEMATCH';
+    if (String(match.Slutspel || '').toUpperCase().includes('SEMIFINAL') || String(match.Omgång || '').toUpperCase().includes('SEMIFINAL')) {
+        roundStr = 'SEMIFINAL';
+    } else if (String(match.Slutspel || '').toUpperCase().includes('FINAL') || String(match.Omgång || '').toUpperCase().includes('FINAL')) {
+        roundStr = 'FINAL';
+    }
+    
+    let dateStr = match.Matchdatum ? String(match.Matchdatum).substring(0, 10) : (match.Datum ? String(match.Datum).substring(0, 10) : '');
+
+    // 3. Spelplats (Endast Dåvarande/Historisk), Publik & Domare
+    const cleanStr = val => (val && typeof val === 'string' && !['nan', 'okänd', 'null', 'undefined'].includes(val.trim().toLowerCase())) ? val.trim() : null;
+    let histName = cleanStr(match.Arena_Historisk);
+    let origName = cleanStr(match.Spelplats) || cleanStr(match.Arena);
+    let ortName  = cleanStr(match.Ort);
+
+    // Välj i första hand det historiska namnet, därefter originalnamnet, sist orten.
+    let primaryArena = histName || origName || ortName || 'Uppgift saknas';
+    let arenaHtml = primaryArena;
+
+    // Lägg till orten om den inte redan finns i arenanamnet (för tydlighetens skull)
+    if (ortName && primaryArena !== 'Uppgift saknas' && !primaryArena.toLowerCase().includes(ortName.toLowerCase())) {
+        arenaHtml += ` (${ortName})`;
+    }
+
+    let domarStr = match.Domare ? String(match.Domare).trim() : '';
+    let formateradDomare = 'Uppgift saknas';
+    if (domarStr && !domarStr.toLowerCase().includes('uppgift saknas') && !domarStr.toLowerCase().includes('okänd')) {
+        if (domarStr.includes(',')) {
+            let parts = domarStr.split(',');
+            formateradDomare = `${parts.slice(1).join(' ').trim()} ${parts[0].trim()}`;
+        } else {
+            formateradDomare = domarStr;
+        }
+        // Tvätta domarnamnet innan orten läggs på
+        formateradDomare = cleanDisplayName(formateradDomare);
+
+        let domarOrt = match.Domarort || match.Domare_Ort || match.Ort_Domare;
+        if (domarOrt && String(domarOrt).trim() !== '' && !String(domarOrt).toLowerCase().includes('nan')) {
+            formateradDomare += ` (${String(domarOrt).trim()})`;
+        }
+    }
+
+    let matchYearStr = String(match.År || match.Säsong || (dateStr ? dateStr.substring(0,4) : ''));
+    let rawPublik = match.Publik;
+    let publikText = 'Uppgift saknas';
+    
+    if (rawPublik && String(rawPublik).trim() !== '' && String(rawPublik).trim() !== '0' && !String(rawPublik).toLowerCase().includes('uppgift saknas')) {
+        publikText = Number(rawPublik).toLocaleString('sv-SE');
+    } else if (matchYearStr === '2020' || matchYearStr === '2021') {
+        publikText = '0 (Spelades utan publik p.g.a. Covid-19)';
+    }
+
+    // 4. Generera händelser (Målskyttar)
+    let goalsHtml = '';
+    let goals = match.Målskyttar || [];
+    
+    if (goals.length > 0) {
+        goalsHtml = `
+            <div class="mb-6">
+                <h4 class="text-sm font-bold text-slate-800 uppercase tracking-wider mb-3 pb-1 border-b border-slate-100">Händelser</h4>
+                <div class="space-y-2.5">
+        `;
+        
+        let currentHomeGoals = 0;
+        let currentAwayGoals = 0;
+        
+        goals.forEach(g => {
+            let isHomeScorer = g.lag === match.Hemmalag;
+            if (isHomeScorer) currentHomeGoals++; else currentAwayGoals++;
+    
+            let rawNot = String(g.not || "").trim();
+            let notLower = rawNot.toLowerCase();
+            let skyttLower = String(g.skytt_visning || g.skytt || "").toLowerCase();
+            let extraNoteHtml = '';
+
+            if (notLower.includes('straff')) {
+                extraNoteHtml = `<span class="text-[10px] text-slate-500 font-bold ml-2 uppercase">(Straff)</span>`;
+            } else if (skyttLower.includes('självmål')) {
+                // Dela vid kommatecken/semikolon och rensa bort GWG/självmål först
+                let parts = rawNot
+                    .split(/[,;]/)
+                    .map(p => p.replace(/självmål|sjm|gwg/gi, '').replace(/[()]/g, '').trim())
+                    .filter(p => p && !['nan', 'okänd', 'okänt', 'null', '-'].includes(p.toLowerCase()));
+
+                // Om 2 delar återstår ("Efternamn, Förnamn"), vänd dem. Annars behåll som det är.
+                let ownGoalPlayer = parts.length === 2 ? `${parts[1]} ${parts[0]}` : parts.join(' ');
+                ownGoalPlayer = cleanDisplayName(ownGoalPlayer);
+
+                if (ownGoalPlayer) {
+                    extraNoteHtml = `<span class="text-[10px] text-slate-500 font-bold ml-2 uppercase">(${ownGoalPlayer})</span>`;
+                }
+            } else if (notLower.includes('självmål') || notLower.includes('sjm')) {
+                extraNoteHtml = `<span class="text-[10px] text-rose-500 font-bold ml-2 uppercase">(Självmål)</span>`;
+            }
+
+            let textColor = isHomeScorer ? "text-blue-900" : "text-rose-900";
+            let pillClass = isHomeScorer ? "bg-blue-50 text-blue-700 border border-blue-100" : "bg-rose-50 text-rose-700 border border-rose-100";
+            
+            let isGwgHtml = g.is_gwg 
+                ? `<span class="bg-amber-100 text-amber-800 text-[10px] font-black px-1.5 py-0.5 rounded uppercase tracking-wide border border-amber-200" title="Matchavgörande mål">GWG</span>` 
+                : '';
+            
+            let inbordStr = g.innebord 
+                ? `<span class="text-xs font-bold px-2 py-0.5 rounded font-mono ${pillClass}">${g.innebord}</span>` 
+                : `<span class="text-xs font-bold px-2 py-0.5 rounded font-mono ${pillClass}">${currentHomeGoals}–${currentAwayGoals}</span>`;
+
+            let safeScorerKey = String(g.skytt || g.skytt_visning || "").replace(/'/g, "\\'");
+            
+            let clickableScorerHtml = `<span class="font-bold ${textColor} hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="Klicka för att se spelarkarriär" onclick="document.getElementById('inspector-modal').classList.add('hidden'); window['openScorerModal']('${safeScorerKey}');">${g.skytt_visning}</span>`;
+
+            let cleanMinut = g.minut ? String(g.minut).replace('.0', '').trim() : '';
+
+            goalsHtml += `
+                <div class="flex items-center text-sm group hover:bg-slate-50 p-1 -ml-1 rounded transition-colors">
+                    <span class="text-base mr-3 opacity-80 group-hover:opacity-100 transition-opacity">⚽</span>
+                    
+                    <div class="flex items-baseline flex-wrap gap-1">
+                        ${clickableScorerHtml}
+                        <span class="text-slate-500 font-medium text-xs ml-1">${cleanMinut ? cleanMinut + "'" : ''}</span>
+                        ${extraNoteHtml}
+                    </div>
+                    
+                    <div class="ml-auto flex items-center gap-2">
+                        ${isGwgHtml}
+                        ${inbordStr}
+                    </div>
+                </div>
+            `;
+        });
+        
+        goalsHtml += `</div></div>`;
+    }
+
+    // 4.5 Generera Utvisningar (Röda kort)
+    let cardsHtml = '';
+    let cards = match.Utvisningar || [];
+    
+    if (cards.length > 0) {
+        cardsHtml = `
+            <div class="mb-6">
+                <h4 class="text-sm font-bold text-rose-800 uppercase tracking-wider mb-3 pb-1 border-b border-slate-100 flex items-center gap-2">
+                    <span>Utvisningar</span>
+                </h4>
+                <div class="space-y-2.5">
+        `;
+        
+        cards.forEach(u => {
+            let isHomeCard = u.Klubb === match.Hemmalag;
+            let rawName = String(u.Namn || "Okänd spelare").trim();
+            let displayName = rawName.replace(/\\s*\\(\\d{4}\\)$/, "").trim();
+            
+            let textColor = isHomeCard ? "text-blue-900" : "text-slate-900";
+            let safeKey = rawName.replace(/'/g, "\\'");
+            
+            let clickableCardName = `<span class="font-bold ${textColor} hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="Klicka för att se karriär och matchfakta." onclick="document.getElementById('inspector-modal').classList.add('hidden'); window['openScorerModal']('${safeKey}')">${displayName}</span>`;
+
+            let cleanMinut = u.Minut ? String(u.Minut).replace('.0', '').trim() : '';
+
+            cardsHtml += `
+                <div class="flex items-center text-sm group hover:bg-slate-50 p-1 -ml-1 rounded transition-colors">
+                    <span class="text-base mr-3 opacity-90 drop-shadow-sm">🟥</span>
+                    
+                    <div class="flex items-baseline flex-wrap gap-1">
+                        ${clickableCardName}
+                        <span class="text-slate-500 font-medium text-xs ml-1">${cleanMinut ? cleanMinut + "'" : ''}</span>
+                    </div>
+                </div>
+            `;
+        });
+        
+        cardsHtml += `</div></div>`;
+    }
+
+    // 5. Generera Målvakter
+    let goalkeeperHtml = '';
+    let hGkRaw = match.Hemmamålvakt ? String(match.Hemmamålvakt).trim() : '';
+    let bGkRaw = match.Bortamålvakt ? String(match.Bortamålvakt).trim() : '';
+    
+    if (hGkRaw || bGkRaw) {
+        goalkeeperHtml = `
+            <div>
+                <h4 class="text-sm font-bold text-slate-800 uppercase tracking-wider mb-3 pb-1 border-b border-slate-100">Målvakter</h4>
+                <div class="grid grid-cols-2 gap-3 text-sm">
+        `;
+        
+        if (hGkRaw) {
+            let formH = hGkRaw.includes(',') ? `${hGkRaw.split(',')[1].trim()} ${hGkRaw.split(',')[0].trim()}` : hGkRaw;
+            // Tvätta namnet för skärmen!
+            formH = cleanDisplayName(formH);
+            
+            // ...men skicka fortfarande det råa namnet (med '1' osv) till databas-sökningen!
+            let safeHGkRaw = hGkRaw.replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            
+            let clickableHGk = `<div class="font-bold text-slate-800 truncate hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="Klicka för att se målvaktskarriär" onclick="document.getElementById('inspector-modal').classList.add('hidden'); window['openPersonModal']('${safeHGkRaw}', 'gk');">${formH}</div>`;
+
+            goalkeeperHtml += `
+                <div class="flex items-center gap-2.5 bg-slate-50 p-2.5 rounded-lg border border-slate-100 justify-start">
+                    <span class="text-base text-slate-400">🧤</span>
+                    ${clickableHGk}
+                </div>
+            `;
+        } else {
+            goalkeeperHtml += `<div></div>`;
+        }
+        
+        if (bGkRaw) {
+            let formB = bGkRaw.includes(',') ? `${bGkRaw.split(',')[1].trim()} ${bGkRaw.split(',')[0].trim()}` : bGkRaw;
+            // Tvätta namnet för skärmen!
+            formB = cleanDisplayName(formB);
+            
+            // ...men skicka fortfarande det råa namnet (med '1' osv) till databas-sökningen!
+            let safeBGkRaw = bGkRaw.replace(/'/g, "\\'").replace(/"/g, "&quot;");
+            
+            let clickableBGk = `<div class="font-bold text-slate-800 truncate hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="Klicka för att se målvaktskarriär" onclick="document.getElementById('inspector-modal').classList.add('hidden'); window['openPersonModal']('${safeBGkRaw}', 'gk');">${formB}</div>`;
+
+            goalkeeperHtml += `
+                <div class="flex items-center gap-2.5 bg-slate-50 p-2.5 rounded-lg border border-slate-100 justify-end text-right flex-row-reverse">
+                    <span class="text-base text-slate-400">🧤</span>
+                    ${clickableBGk}
+                </div>
+            `;
+        } else {
+            goalkeeperHtml += `<div></div>`;
+        }
+        
+        goalkeeperHtml += `</div></div>`;
+    }
+
+    // 6. Huvudrubriken: Datum, Säsong, Omgång
+    document.getElementById('inspector-title').innerHTML = `
+        <span class="text-slate-300 font-bold uppercase tracking-wider text-sm flex items-center gap-2">
+            <span>📅 ${dateStr || 'Datum okänt'}</span>
+            <span class="text-slate-500">|</span>
+            <span>${seasonStr}</span>
+            <span class="text-slate-500">|</span>
+            <span>${roundStr}</span>
+        </span>
+    `;
+    document.getElementById('inspector-subtitle').innerHTML = "";
+
+    // ==========================================
+    // SNITT A: SKRIVBORDS-DETEKTOR (Ligger INNAN vi bygger Body!)
+    // ==========================================
+    let notStr = String(match.NOT || match.Not || "").trim();
+    let warningBannerHtml = '';
+    
+    if (notStr && notStr.toLowerCase() !== 'mästerskapsserien') {
+        let lowerNot = notStr.toLowerCase();
+        if (lowerNot.includes('annullerad') || lowerNot.includes('avbrut') || lowerNot.includes('kvalificerad') || lowerNot.includes('w.o')) {
+            
+            let explanation = "";
+            if (lowerNot.includes('annullerad')) explanation = "Matchen annullerades i efterhand. Händelser och mål kan ändå finnas registrerade i spelarnas personliga karriärsstatistik.";
+            else if (lowerNot.includes('avbrut')) explanation = "Matchen blev avbruten. Resultatet kan ha fastställts i efterhand av fotbollsförbundet.";
+            else if (lowerNot.includes('kvalificerad')) explanation = "Resultatet ändrades vid skrivbordet på grund av användandet av en okvalificerad spelare.";
+            else if (lowerNot.includes('w.o')) explanation = "Matchen avgjordes på Walkover (W.O).";
+
+            warningBannerHtml = `
+                <div class="mx-2 mb-6 bg-amber-50 border-l-4 border-amber-500 p-4 rounded-r-lg shadow-sm">
+                    <div class="flex items-start gap-3">
+                        <span class="text-amber-500 text-xl">⚠️</span>
+                        <div class="text-amber-900 text-sm leading-relaxed">
+                            <strong>Officiell matchanteckning: ${notStr}</strong><br>
+                            <span class="text-xs opacity-90">${explanation} Eventuella målskyttar nedan redovisas baserat på vad som hände på planen.</span>
                         </div>
-                    </div>`;
-                aliasesInfo.classList.remove('hidden');
+                    </div>
+                </div>
+            `;
+        }
+    }
+    
+    // 7. Bygg Body-strukturen
+    let html = `
+        <!-- ÖVRE DELEN: INFO-BAR -->
+        <div class="bg-slate-800 text-slate-300 p-3 -mx-6 -mt-6 mb-6 relative rounded-t-xl text-[11px] font-semibold tracking-wider uppercase flex justify-center items-center gap-4 border-b-4 border-blue-600 shadow-sm flex-wrap text-center">
+            <span class="flex items-center gap-1.5"><span class="text-rose-400 text-sm">📍</span> ${arenaHtml}</span>
+            <span class="text-slate-500 hidden sm:inline">|</span>
+            <span class="flex items-center gap-1.5"><span class="text-indigo-400 text-sm">👥</span> ${publikText}</span>
+            <span class="text-slate-500 hidden sm:inline">|</span>
+            <span class="flex items-center gap-1.5"><span class="text-amber-400 text-sm">⚖️</span> ${formateradDomare}</span>
+        </div>
+
+        ${warningBannerHtml} <!-- HÄR LÄGGER VI IN DEN! -->
+
+        <!-- MELLANDELEN: Lagen & Resultatet -->
+        <div class="mb-8 mt-2">
+            <div class="flex justify-between items-center w-full gap-2">
+                <div class="text-xl md:text-2xl font-black text-slate-800 flex-1 text-right leading-tight">${match.Hemmalag}</div>
+                <div class="flex flex-col items-center justify-center shrink-0 mx-2 md:mx-4">
+                    <div class="text-4xl font-black bg-blue-600 text-white rounded-lg px-5 py-2 shadow-md font-mono tracking-tight">${match.HM} – ${match.BM}</div>
+                </div>
+                <div class="text-xl md:text-2xl font-black text-slate-800 flex-1 text-left leading-tight">${match.Bortalag}</div>
+            </div>
+        </div>
+     
+        <!-- NEDRE DELEN: Händelser -->
+        <div class="px-2 text-slate-900 border-t border-slate-100 pt-6 mt-4">
+            ${goalsHtml}
+            ${cardsHtml}
+        </div>
+    `;
+    
+    document.getElementById('inspector-content').innerHTML = html;
+    document.getElementById('inspector-modal').classList.remove('hidden');
+};
+
+// ==========================================
+// MODAL: VISA ETT LAGS MATCHER FÖR EN SÄSONG
+// ==========================================
+window.openTeamSeasonModal = function(teamName, seasonId) {
+    if (!teamName || !seasonId) return;
+    if (typeof MATCH_DATA === 'undefined') return;
+
+    // Hämta säsongens snygga namn
+    let seasonName = (typeof getSeasonName === 'function') ? getSeasonName(seasonId) : seasonId;
+
+    // Sätt rubriken
+    document.getElementById('team-season-title').innerText = `${teamName}`;
+    document.getElementById('team-season-subtitle').innerText = `Spelschema för säsongen ${seasonName}`;
+
+    // Hitta alla matcher för detta lag denna säsong
+    let teamMatches = MATCH_DATA.filter(m => {
+        let isRightSeason = (String(m.Säsong) === String(seasonId) || String(m.Säs) === String(seasonId) || String(m.År) === String(seasonId));
+        let isPlaying = (m.Hemmalag === teamName || m.Bortalag === teamName);
+        return isRightSeason && isPlaying && !m.Annullerad;
+    });
+
+    // Sortera kronologiskt (eller på omgång om datum saknas)
+    teamMatches.sort((a, b) => {
+        let dateA = new Date(a.Datum || a.Matchdatum || "1900-01-01").getTime();
+        let dateB = new Date(b.Datum || b.Matchdatum || "1900-01-01").getTime();
+        if (dateA !== dateB) return dateA - dateB;
+        
+        let omgA = parseInt(String(a.Omgång).replace('M', '100')) || 0;
+        let omgB = parseInt(String(b.Omgång).replace('M', '100')) || 0;
+        return omgA - omgB;
+    });
+
+    let html = '';
+    
+    if (teamMatches.length === 0) {
+        html = `<div class="p-8 text-center text-slate-500 font-bold">Hittade inga matcher för ${teamName} denna säsong.</div>`;
+    } else {
+        teamMatches.forEach(m => {
+            let isHome = m.Hemmalag === teamName;
+            let opp = isHome ? m.Bortalag : m.Hemmalag;
+            let haText = isHome ? '<span class="bg-slate-200 text-slate-700 px-2 py-0.5 rounded text-[10px] font-bold">HEMMA</span>' : '<span class="bg-slate-700 text-slate-100 px-2 py-0.5 rounded text-[10px] font-bold">BORTA</span>';
+            
+            let hm = parseInt(m.HM);
+            let bm = parseInt(m.BM);
+            let teamGoals = isHome ? hm : bm;
+            let oppGoals = isHome ? bm : hm;
+            
+            let resClass = "text-slate-600";
+            let pointsHtml = "";
+            let resDisplay = "";
+            
+            if (!isNaN(teamGoals) && !isNaN(oppGoals)) {
+                resDisplay = `${teamGoals}–${oppGoals}`;
+                if (teamGoals > oppGoals) { resClass = "text-emerald-600"; pointsHtml = `<span class="text-xs font-black text-emerald-600 ml-3">V</span>`; }
+                else if (teamGoals < oppGoals) { resClass = "text-rose-600"; pointsHtml = `<span class="text-xs font-black text-rose-600 ml-3">F</span>`; }
+                else { resClass = "text-amber-600"; pointsHtml = `<span class="text-xs font-black text-amber-600 ml-3">O</span>`; }
+            } else {
+                resDisplay = "Ej spelad";
+            }
+
+            let dateSv = typeof window.formatDateSv === 'function' ? window.formatDateSv(m.Datum || m.Matchdatum) : (m.Datum || m.Matchdatum || '').substring(0, 10);
+            let safeMatchId = String(m.Match_ID || m.Matchnr).replace(/'/g, "\\'");
+
+            html += `
+                <div class="flex items-center justify-between p-4 bg-white hover:bg-blue-50 transition-colors cursor-pointer group border-b border-slate-100" onclick="window.openMatchDetailsModal('${safeMatchId}')">
+                    <div class="flex flex-col gap-1 w-1/4">
+                        <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Omg ${m.Omgång || '-'}</span>
+                        <span class="text-sm font-medium text-slate-700">${dateSv}</span>
+                    </div>
+                    
+                    <div class="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-4 flex-1">
+                        ${haText}
+                        <span class="font-bold text-slate-800 text-base md:text-lg group-hover:text-blue-700">${opp}</span>
+                    </div>
+                    
+                    <div class="flex items-center">
+                        <span class="text-xl md:text-2xl font-black ${resClass} bg-slate-50 px-3 py-1 rounded border border-slate-100 font-mono drop-shadow-sm group-hover:border-blue-200">${resDisplay}</span>
+                        ${pointsHtml}
+                    </div>
+                </div>
+            `;
+        });
+    }
+
+    document.getElementById('team-season-content').innerHTML = html;
+    document.getElementById('team-season-modal').classList.remove('hidden');
+};
+
+window.openStreakModal = function(title, subtitle, matchIdsStr) {
+    if (!matchIdsStr || typeof MATCH_DATA === 'undefined') return;
+    
+    let matchIds = matchIdsStr.split(',');
+    document.getElementById('team-season-title').innerText = title;
+    document.getElementById('team-season-subtitle').innerText = subtitle;
+
+    // Filtrera fram exakt de matcher som skapade sviten
+    let streakMatches = MATCH_DATA.filter(m => matchIds.includes(String(m.Match_ID || m.Matchnr).replace('.0', '')));
+    streakMatches.sort((a, b) => new Date(a.Datum || a.Matchdatum) - new Date(b.Datum || b.Matchdatum));
+
+    let html = '';
+    streakMatches.forEach(m => {
+        let haText = '<span class="bg-slate-200 text-slate-700 px-2 py-0.5 rounded text-[10px] font-bold">MATCH</span>';
+        let resClass = "text-slate-600";
+        let resDisplay = `${m.HM}–${m.BM}`;
+        let dateSv = typeof window.formatDateSv === 'function' ? window.formatDateSv(m.Datum || m.Matchdatum) : (m.Datum || m.Matchdatum || '').substring(0, 10);
+        let safeMatchId = String(m.Match_ID || m.Matchnr).replace(/'/g, "\\'");
+
+        html += `
+            <div class="flex items-center justify-between p-4 bg-white hover:bg-blue-50 transition-colors cursor-pointer group border-b border-slate-100" onclick="window.openMatchDetailsModal('${safeMatchId}')">
+                <div class="flex flex-col gap-1 w-1/4">
+                    <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Omg ${m.Omgång || '-'}</span>
+                    <span class="text-sm font-medium text-slate-700">${dateSv}</span>
+                </div>
+                <div class="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-4 flex-1">
+                    ${haText}
+                    <span class="font-bold text-slate-800 text-base md:text-lg group-hover:text-blue-700">${m.Hemmalag} - ${m.Bortalag}</span>
+                </div>
+                <div class="flex items-center">
+                    <span class="text-xl md:text-2xl font-black ${resClass} bg-slate-50 px-3 py-1 rounded border border-slate-100 font-mono drop-shadow-sm">${resDisplay}</span>
+                </div>
+            </div>
+        `;
+    });
+
+    document.getElementById('team-season-content').innerHTML = html;
+    document.getElementById('team-season-modal').classList.remove('hidden');
+};
+
+// ==========================================
+// GLOBALA VARIABLER FÖR SORTERING
+// ==========================================
+window.scorer_sortCol = 'mal';
+window.scorer_sortAsc = false;
+
+function doSortScorers(col) {
+    if (window.scorer_sortCol === col) {
+        window.scorer_sortAsc = !window.scorer_sortAsc;
+    } else {
+        window.scorer_sortCol = col;
+        // Textsortering börjar stigande (A-Ö), siffror börjar fallande (Högst först)
+        window.scorer_sortAsc = (col === 'namnVisning' || col === 'klubbar'); 
+    }
+    renderScorers();
+}
+
+// ==========================================
+// MODAL-FUNKTIONER FÖR MÅLSKYTTAR
+// ==========================================
+function closeScorerModal() {
+    let m = document.getElementById('scorer-modal');
+    if (m) m.classList.add('hidden');
+}
+
+function openScorerModal(rawName, filterOpponent = null) {
+    if (typeof window.closeOtherPersonModals === 'function') {
+        window.closeOtherPersonModals('scorer-modal');
+    }
+
+    window._lastScorerModalRawName = rawName;
+    let cleanFilterOpp = filterOpponent ? String(filterOpponent).trim() : '';
+    let cleanFilterOppLower = cleanFilterOpp.toLowerCase();
+
+    // Om SCORER_INFO (ex. fliken Malskyttenamn) läses in i framtiden används den, annars tom
+    let personData = null;
+    if (typeof SCORER_INFO !== 'undefined' && SCORER_INFO[rawName]) {
+        personData = SCORER_INFO[rawName];
+    } else if (typeof GK_INFO !== 'undefined' && GK_INFO[rawName]) {
+        personData = GK_INFO[rawName]; 
+    }
+    personData = personData || {};
+
+    let fodd = personData.Född || null;
+    let avliden = personData.Avliden || personData.Avled || null; 
+    let fodelseAr = personData.År || personData.Födelseår || null; 
+    let kungTitlar = personData.Skyttekung || [];
+    let displayTitle = String(rawName).replace(/\\s*\\(999[1-9]\\)$/, ' (okänt födelseår)');
+
+    // 1. Hämta grundnamnet (Visningsnamn från Python, eller rånamnet som fallback)
+    let baseName = personData.Visningsnamn || rawName;
+    
+    // 2. STÄDHAMMAREN: Tvinga bort (ÅÅÅÅ) oavsett var namnet kom ifrån, så vi aldrig får dubbla!
+    let cleanName = String(baseName).replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+    
+    // 3. Bygg den snygga, konsekventa rubriken med ev. NyttNamn, grått födelseår och Smeknamn
+    let nyttNamnRaw = personData.NyttNamn ? String(personData.NyttNamn).trim() : "";
+    let cleanNyttNamn = nyttNamnRaw.replace(/^\\(|\\)$/g, "").trim();
+    let nyttNamnHtml = cleanNyttNamn ? ` (${cleanNyttNamn})` : "";
+
+    let yearBadge = fodelseAr ? ` <span class="text-slate-400 font-normal text-xl">(${fodelseAr})</span>` : "";
+
+    let smeknamnRaw = personData.Smeknamn ? String(personData.Smeknamn).trim() : "";
+    let nickBadge = smeknamnRaw
+        ? ` <span class="inline-flex items-center bg-sky-100 text-sky-800 text-sm sm:text-base font-semibold italic px-3 py-0.5 rounded-full ml-2 align-middle border border-sky-200">&ldquo;${smeknamnRaw}&rdquo;</span>`
+        : "";
+
+    let nameHtml = `${cleanName}${nyttNamnHtml}${yearBadge}${nickBadge}`;
+    
+    if (kungTitlar.length > 0) {
+        let titleStr = kungTitlar.join(", ");
+        nameHtml += ` <span class="inline-flex items-center bg-amber-100 text-amber-700 text-[10px] uppercase font-black tracking-widest px-2 py-1 rounded-full ml-3 align-middle drop-shadow-sm border border-amber-200" title="Skyttekung ${titleStr}">👑 Vinnare</span>`;
+    }
+    if (cleanFilterOpp) {
+        nameHtml += ` <span class="inline-flex items-center gap-1.5 bg-indigo-100 text-indigo-800 text-xs font-bold px-2.5 py-1 rounded-full ml-2 align-middle border border-indigo-200">Mot ${cleanFilterOpp} <button type="button" onclick="openScorerModal(window._lastScorerModalRawName)" class="ml-1 text-[10px] bg-white hover:bg-indigo-600 hover:text-white text-indigo-700 px-1.5 py-0.5 rounded-full border border-indigo-200 transition-colors cursor-pointer" title="Rensa motståndsfilter och visa hela karriären">✕ Visa hela karriären</button></span>`;
+    }
+    nameHtml = String(nameHtml).replace(/\\s*\\(999[1-9]\\)/g, ' <span class="text-sm font-normal text-slate-400">(okänt födelseår)</span>');
+    document.getElementById('scorer-modal-name').innerHTML = nameHtml;
+
+    // 2. ÅLDERSBERÄKNING
+    let foddSv = fodd && typeof window.formatDateSv === 'function' ? window.formatDateSv(fodd) : (fodd || fodelseAr || "");
+    let avlidenSv = avliden && typeof window.formatDateSv === 'function' ? window.formatDateSv(avliden) : (avliden || "");
+    let ageText = "Ingen åldersdata tillgänglig";
+
+    if (fodd && typeof calculateExactAge === 'function') {
+        if (avliden) {
+            ageText = `Född: ${foddSv} &nbsp;|&nbsp; Avled: ${avlidenSv} (Blev ${calculateExactAge(fodd, avliden)} år)`;
+        } else {
+            let currentAge = calculateExactAge(fodd, new Date());
+            ageText = currentAge > 100 ? `Född: ${foddSv}` : `Född: ${foddSv} &nbsp;|&nbsp; Ålder just nu: ${currentAge} år`;
+        }
+    } else if (fodelseAr) {
+        ageText = `Född år: ${fodelseAr}`;
+    }
+    document.getElementById('scorer-modal-age-text').innerHTML = ageText;
+
+    // 3. SAMLA ALLA MÅL (Nu med separerade match-räknare + ev. motståndsfilter)
+    let stats = { mal: 0, gwg: 0, straff: 0, sjm: 0, utv: 0, sasonger: new Set(), sasonger_utv: new Set() };
+    let match_goals = new Set();   
+    let match_owngoals = new Set(); 
+    let clubs = new Set();
+    let personEvents = [];
+
+    MATCH_DATA.forEach(match => {
+        if (!match || match.Annullerad) return;
+        
+        let checkYear = String(match.År || match.Säsong || '').replace(/\\.0$/, '').trim();
+        let currentSeasonStr = checkYear || String(match.Säs || '').trim();
+        let matchDate = match.Datum ? String(match.Datum).trim() : (String(match.År) + "-06-15");
+        let matchId = (match.Match_ID !== undefined && match.Match_ID !== null && String(match.Match_ID).trim() !== '')
+            ? String(match.Match_ID).trim()
+            : (match.Matchnr !== undefined && match.Matchnr !== null ? String(match.Matchnr).trim() : '');
+
+        // --- MÅL ---
+        const matchGoals = match.Målskyttar || match.goals || match.Goals || [];
+
+        matchGoals.forEach(g => {
+            let sNotLower = (g.not || "").toLowerCase();
+            let skyttLower = (g.skytt || g.skytt_visning || "").toLowerCase();
+            let isOwn = sNotLower.includes("sjm") || sNotLower.includes("självmål") || skyttLower.includes("sjm") || skyttLower.includes("självmål");
+            let isPen = sNotLower.includes("straff");
+            
+            let pName = String(g.skytt || g.skytt_visning || "Okänd spelare");
+            if (isOwn) {
+                pName = String(g.not || "").trim();
+                if (!pName || pName.toLowerCase() === "sjm" || pName.toLowerCase() === "självmål") pName = "Okänd spelare (Självmål)";
+            }
+            
+            // --- STÄDHAMMAREN: Behåll alla årtal/koder inom parentes, rensa bara GWG/straff ---
+            pName = pName.replace(/,\\s*gwg/gi, "")     // Tar bort ", GWG"
+                         .replace(/\\(straff\\)/gi, "")  // Tar bort (straff)
+                         .trim();
+            
+            if (pName.toLowerCase() === String(rawName).trim().toLowerCase()) {
+                let spelarens_lag = g.lag;
+                if (isOwn) {
+                    spelarens_lag = (g.lag === match.Hemmalag) ? match.Bortalag : match.Hemmalag;
+                }
+                let isHome = spelarens_lag === match.Hemmalag;
+                let oppTeam = isHome ? match.Bortalag : match.Hemmalag;
+
+                // Motståndsfilter (om öppnad från Motståndarläget)
+                if (cleanFilterOpp) {
+                    let oppMatches = String(oppTeam || '').trim().toLowerCase() === cleanFilterOppLower;
+                    let ownClubMatches = isOwn && String(spelarens_lag || '').trim().toLowerCase() === cleanFilterOppLower;
+                    if (!oppMatches && !ownClubMatches) return;
+                }
+
+                let uniqueMatchString = match.Match_ID || `${match.Datum}_${match.Hemmalag}_${match.Bortalag}`;
+                
+                if (isOwn) {
+                    stats.sjm++;
+                    match_owngoals.add(uniqueMatchString);
+                } else {
+                    stats.mal++;
+                    if (g.is_gwg) stats.gwg++;
+                    if (isPen) stats.straff++;
+                    match_goals.add(uniqueMatchString);
+                }
+                
+                if (spelarens_lag) clubs.add(spelarens_lag);
+                if (currentSeasonStr) stats.sasonger.add(currentSeasonStr);
+
+                let hmNum = parseInt(match.HM, 10);
+                let bmNum = parseInt(match.BM, 10);
+                let outcomeStr = "";
+                let displayRes = `${match.HM}–${match.BM}`;
+                
+                if (!isNaN(hmNum) && !isNaN(bmNum)) {
+                    let teamGoals = isHome ? hmNum : bmNum;
+                    let oppGoals = isHome ? bmNum : hmNum;
+                    
+                    if (teamGoals > oppGoals) outcomeStr = '<span class="font-bold text-emerald-600 ml-1">(V)</span>';
+                    else if (teamGoals < oppGoals) outcomeStr = '<span class="font-bold text-rose-600 ml-1">(F)</span>';
+                    else outcomeStr = '<span class="font-bold text-amber-600 ml-1">(O)</span>';
+
+                    if (!isHome) displayRes = `${bmNum}–${hmNum}`;
+                }
+                
+                personEvents.push({
+                    matchId: matchId,
+                    dateRaw: matchDate,
+                    dateSv: typeof window.formatDateSv === 'function' ? window.formatDateSv(matchDate) : matchDate,
+                    ha: isHome ? '(H)' : '(B)',
+                    team: spelarens_lag,
+                    opp: oppTeam,
+                    res: `${displayRes} ${outcomeStr}`,
+                    min: g.minut ? `i minut ${String(g.minut).replace('.0', '').trim()}'` : '',
+                    isOwnGoal: isOwn,
+                    isRedCard: false,
+                    info: isOwn ? '[Självmål]' : (isPen ? '[Straffmål]' : (g.is_gwg ? '[GWG]' : ''))
+                });
+            }
+        }); // <-- HÄR STÄNGS BARA MÅL-LOOP (1)
+
+        // ==========================================
+        // DEL 2: HANTERA UTVISNINGAR
+        // ==========================================
+        const matchUtv = match.Utvisningar || [];
+        matchUtv.forEach(u => {
+            let rawU = String(u.Namn || "").trim();
+            let rawM = String(rawName || "").trim();
+            let cleanU = rawU.replace(/\\s*\\(\\d{4}\\)$/, '');
+            let cleanM = rawM.replace(/\\s*\\(\\d{4}\\)$/, '');
+
+            if (rawU === rawM || cleanU === cleanM) {
+                let isHome = u.Klubb === match.Hemmalag;
+                let oppTeam = isHome ? match.Bortalag : match.Hemmalag;
+
+                // Motståndsfilter (om öppnad från Motståndarläget)
+                if (cleanFilterOpp && String(oppTeam || '').trim().toLowerCase() !== cleanFilterOppLower) return;
+
+                stats.utv++;
+                if (u.Klubb) clubs.add(u.Klubb);
+                if (currentSeasonStr) stats.sasonger_utv.add(currentSeasonStr);
+                
+                let displayRes = isHome ? `${match.HM}–${match.BM}` : `${match.BM}–${match.HM}`;
+
+                personEvents.push({
+                    dateRaw: matchDate,
+                    dateSv: typeof window.formatDateSv === 'function' ? window.formatDateSv(matchDate) : matchDate,
+                    ha: isHome ? '(H)' : '(B)',
+                    team: u.Klubb,
+                    opp: oppTeam,
+                    res: displayRes, 
+                    min: u.Minut ? `i minut ${String(u.Minut).replace('.0', '').trim()}'` : '',
+                    isOwnGoal: false,
+                    isRedCard: true, 
+                    info: '[Utvisning]'
+                });
+            }
+        }); // <-- HÄR STÄNGS BARA UTVISNINGS-LOOP (2)
+
+    }); // <====== HÄR STÄNGS HELA MATCH-LOOPEN
+
+    document.getElementById('scorer-modal-clubs').innerText = Array.from(clubs).join(", ") || "Klubb saknas";
+    
+    // 4. DYNAMISK PRESENTATION AV STATISTIK
+    let gCount = match_goals.size;
+    let oCount = match_owngoals.size;
+    let uCount = stats.utv; 
+    
+    let matchText = "";
+    if (gCount > 0 && oCount > 0) {
+        let oWord = oCount === 1 ? "match" : "matcher";
+        matchText = `Har gjort mål i ${gCount} unika matcher, samt självmål i ${oCount} ${oWord}.`;
+    } else if (gCount > 0) {
+        matchText = `Har gjort mål i ${gCount} unika matcher.`;
+    } else if (oCount > 0) {
+        let oWord = oCount === 1 ? "match" : "matcher";
+        matchText = `Har gjort självmål i ${oCount} unika ${oWord}.`;
+    }
+    
+    // Lägg till text om utvisningar om spelaren har fått rött kort!
+    if (uCount > 0) {
+        let uWord = uCount === 1 ? "gång" : "gånger";
+        if (matchText !== "") matchText += `<br>`; 
+        matchText += `<span class="text-rose-600 font-bold">Har blivit utvisad ${uCount} ${uWord}.</span>`;
+    }
+
+    // Ändra rubriken "Aktiva säsonger" dynamiskt (så det inte ser dumt ut för spelare med bara röda kort)
+    // Bestäm vilken säsongs-hink vi ska räkna ifrån
+    // Om spelaren BARA har röda kort, räknar vi utvisningssäsongerna. Annars mål-säsongerna.
+    let activeSeasonsCount = (gCount === 0 && oCount === 0 && uCount > 0) 
+        ? stats.sasonger_utv.size 
+        : stats.sasonger.size;
+
+    let rubrikText = (gCount === 0 && oCount === 0 && uCount > 0) 
+        ? `Aktiva säsonger i databasen: ${activeSeasonsCount}` 
+        : `Aktiva säsonger med nätkänning: ${activeSeasonsCount}`;
+
+    let statsHtml = `<span class="font-bold text-slate-900">${rubrikText}</span><br>`;
+    if (matchText) statsHtml += `${matchText}<br>`;
+    
+    if (kungTitlar && kungTitlar.length > 0) {
+        let kungStr = kungTitlar.join(", ");
+        statsHtml += `<span class="mt-3 inline-block text-amber-700 font-bold text-sm bg-amber-50 px-3 py-1.5 rounded border border-amber-200 shadow-sm">🏆 Vinnare av Skytteligan: ${kungStr}</span>`;
+    }
+    document.getElementById('scorer-modal-stats-text').innerHTML = statsHtml;
+
+    // NY TABELLRAD I MODALEN (Inkluderar nu "Rött Kort" som en 5:e kolumn!)
+    document.getElementById('scorer-modal-tabellrad').innerHTML = `
+        <div class="grid grid-cols-5 gap-2 text-center font-mono tracking-wide px-4 py-3">
+            <div><span class="text-[10px] md:text-xs text-slate-400 block uppercase mb-1">Mål</span><span class="font-black text-blue-700 text-xl md:text-3xl drop-shadow-sm">${stats.mal}</span></div>
+            <div><span class="text-[10px] md:text-xs text-slate-400 block uppercase mb-1">GWG</span><span class="font-bold text-amber-600 text-lg md:text-2xl">${stats.gwg}</span></div>
+            <div><span class="text-[10px] md:text-xs text-slate-400 block uppercase mb-1">Straff</span><span class="font-bold text-slate-700 text-lg md:text-2xl">${stats.straff}</span></div>
+            <div><span class="text-[10px] md:text-xs text-slate-400 block uppercase mb-1">Självmål</span><span class="font-bold text-rose-600 text-lg md:text-2xl">${stats.sjm}</span></div>
+            <div class="border-l border-slate-200 pl-2"><span class="text-[10px] md:text-xs text-slate-400 block uppercase mb-1">Rött Kort</span><span class="font-bold text-rose-800 text-lg md:text-2xl">${stats.utv}</span></div>
+        </div>
+    `;
+
+    // 5. KRONOLOGIN (Nu med röda kort markerade)
+    const activeFilterType = window.scorer_type || 'NO_OWN'; // Läs av vad användaren letar efter
+    
+    // Sortera först alla händelser i datumordning
+    personEvents.sort((a, b) => new Date(a.dateRaw) - new Date(b.dateRaw));
+
+    if (personEvents.length > 0) {
+        let first, latest;
+
+        // Välj vilka händelser som ska lyftas fram baserat på rullistan
+        if (activeFilterType === 'utv' || activeFilterType === 'UTV') {
+            let utvEvents = personEvents.filter(e => e.isRedCard);
+            first = utvEvents.length > 0 ? utvEvents[0] : personEvents[0];
+            latest = utvEvents.length > 0 ? utvEvents[utvEvents.length - 1] : personEvents[personEvents.length - 1];
+        } else if (activeFilterType === 'OWN') {
+            let ownEvents = personEvents.filter(e => e.isOwnGoal);
+            first = ownEvents.length > 0 ? ownEvents[0] : personEvents[0];
+            latest = ownEvents.length > 0 ? ownEvents[ownEvents.length - 1] : personEvents[personEvents.length - 1];
+        } else if (activeFilterType === 'PENALTY') {
+            let penEvents = personEvents.filter(e => e.info.includes('Straff'));
+            first = penEvents.length > 0 ? penEvents[0] : personEvents[0];
+            latest = penEvents.length > 0 ? penEvents[penEvents.length - 1] : personEvents[personEvents.length - 1];
+        } else {
+            // Standard: Ta de riktiga (framåt) målen
+            let realGoals = personEvents.filter(e => !e.isRedCard && !e.isOwnGoal);
+            first = realGoals.length > 0 ? realGoals[0] : personEvents[0];
+            latest = realGoals.length > 0 ? realGoals[realGoals.length - 1] : personEvents[personEvents.length - 1];
+        }
+
+        let firstAgeStr = fodd && typeof calculateExactAge === 'function' ? ` (${calculateExactAge(fodd, first.dateRaw)} år)` : "";
+        let latestAgeStr = fodd && typeof calculateExactAge === 'function' ? ` (${calculateExactAge(fodd, latest.dateRaw)} år)` : "";
+
+        let verbFirst = first.isRedCard ? "Första utvisningen:" : (first.isOwnGoal ? "Första självmålet:" : "Första målet:");
+        let verbLatest = latest.isRedCard ? "Senaste utvisningen:" : (latest.isOwnGoal ? "Senaste självmålet:" : "Senaste målet:");
+
+        let styleFirst = first.isRedCard ? "bg-red-600 text-white px-1.5 py-0.5 rounded shadow-sm text-xs" : "text-rose-500 font-bold text-sm";
+        let styleLatest = latest.isRedCard ? "bg-red-600 text-white px-1.5 py-0.5 rounded shadow-sm text-xs" : "text-rose-500 font-bold text-sm";
+
+        const firstEl = document.getElementById('scorer-modal-first-text');
+        const latestEl = document.getElementById('scorer-modal-latest-text');
+
+        // Tvättmaskin för decimaler
+        let cleanFirstMin = first.min ? first.min.replace('.0', '') : '';
+        let cleanLatestMin = latest.min ? latest.min.replace('.0', '') : '';
+
+        const firstInner = `${first.dateSv} för <b>${first.team}</b> ${first.ha} mot ${first.opp} ${first.res} ${cleanFirstMin} <span class="${styleFirst} ml-1">${first.info}</span>`;
+        const latestInner = `${latest.dateSv} för <b>${latest.team}</b> ${latest.ha} mot ${latest.opp} ${latest.res} ${cleanLatestMin} <span class="${styleLatest} ml-1">${latest.info}</span>`;
+
+        if (firstEl) firstEl.innerHTML = `${verbFirst} ${window.makeModalMatchLink(first.dateRaw, first.team, first.opp, firstInner)}${firstAgeStr}`;
+        if (latestEl) latestEl.innerHTML = `${verbLatest} ${window.makeModalMatchLink(latest.dateRaw, latest.team, latest.opp, latestInner)}${latestAgeStr}`;
+    } else {
+        const firstEl = document.getElementById('scorer-modal-first-text');
+        const latestEl = document.getElementById('scorer-modal-latest-text');
+        if (firstEl) firstEl.innerHTML = "Saknar händelsedata för denna filtrering.";
+        if (latestEl) latestEl.innerHTML = "";
+    }
+
+    const modalEl = document.getElementById('scorer-modal');
+    if (modalEl) modalEl.classList.remove('hidden');
+}
+
+window.closeOtherPersonModals = function(keepId) {
+    ['person-modal', 'scorer-modal', 'ts-match-modal', 'scorer-season-modal'].forEach(id => {
+        if (id !== keepId) {
+            const el = document.getElementById(id);
+            if (el) el.classList.add('hidden');
+        }
+    });
+};
+
+window._chronoSeasonRefs = [];
+window._tsModalMatchIds = [];
+
+window.openChronoSeasonRef = function(refIdx) {
+    const ref = window._chronoSeasonRefs[refIdx];
+    if (!ref) return;
+    window.openChronoSeasonMatches(ref.rawName, ref.season, ref.club);
+};
+
+window.openChronoSeasonMatches = function(rawName, seasonStr, clubStr = '') {
+    const modal = document.getElementById('ts-match-modal');
+    const tbody = document.getElementById('ts-modal-body');
+    if (!modal || !tbody || typeof MATCH_DATA === 'undefined') return;
+
+    if (typeof window.closeOtherPersonModals === 'function') {
+        window.closeOtherPersonModals('ts-match-modal');
+    }
+
+    const targetSeason = String(seasonStr || '').trim();
+    const targetClubLower = String(clubStr || '').trim().toLowerCase();
+
+    const normScorerName = (str, keepYear = true) => {
+        let s = String(str || '')
+            .replace(/,\\s*gwg/gi, '')
+            .replace(/\\(straff\\)/gi, '')
+            .trim();
+        let yearPart = '';
+        const ym = s.match(/\\((\\d{4})\\)/);
+        if (ym) {
+            yearPart = ym[1];
+            s = s.replace(/\\s*\\(\\d{4}\\)/g, '').trim();
+        }
+        if (s.includes(',')) {
+            const parts = s.split(',');
+            s = parts.slice(1).join(' ').trim() + ' ' + parts[0].trim();
+        }
+        s = s.toLowerCase().replace(/\\s+/g, ' ').trim();
+        return (keepYear && yearPart) ? `${s} (${yearPart})` : s;
+    };
+
+    const targetWithYear = normScorerName(rawName, true);
+    const targetNoYear   = normScorerName(rawName, false);
+    const targetHasYear  = /\\(\\d{4}\\)/.test(String(rawName || ''));
+
+    const matchedGames = [];
+    const foundClubs = new Set();
+    let totalGoals = 0;
+
+    MATCH_DATA.forEach(m => {
+        if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+
+        // 1. Kontrollera att matchen hör till rätt säsong
+        const mSeasonLabel = typeof getSeasonName === 'function'
+            ? String(getSeasonName(m.Säs || m.Säsong || m.År)).trim()
+            : String(m.Säsong || m.År || '').trim();
+        const mSeasonRaw = String(m.Säsong || '').replace(/\\.0$/, '').trim();
+        const mSasRaw    = String(m.Säs || '').replace(/\\.0$/, '').trim();
+        const mYearRaw   = String(m.År || '').replace(/\\.0$/, '').trim();
+
+        const isSameSeason =
+            mSeasonLabel === targetSeason ||
+            mSeasonRaw === targetSeason ||
+            mSasRaw === targetSeason ||
+            (!targetSeason.includes('/') && mYearRaw === targetSeason);
+
+        if (!isSameSeason) return;
+
+        // 2. Plocka ut spelarens mål i matchen
+        const goals = m.Målskyttar || m.goals || m.Goals || [];
+        if (!Array.isArray(goals) || goals.length === 0) return;
+
+        const playerGoalsInMatch = [];
+        goals.forEach(g => {
+            const notLower   = String(g.not || '').toLowerCase();
+            const skyttLower = String(g.skytt || g.skytt_visning || '').toLowerCase();
+            if (notLower.includes('sjm') || notLower.includes('självmål') || skyttLower.includes('sjm') || skyttLower.includes('självmål')) {
+                return;
+            }
+
+            const rawG = String(g.skytt || g.skytt_visning || '').trim();
+            const gWithYear = normScorerName(rawG, true);
+            const gNoYear   = normScorerName(rawG, false);
+            const gHasYear  = /\\(\\d{4}\\)/.test(rawG);
+
+            let isMatch = false;
+            if (targetHasYear && gHasYear) {
+                isMatch = (gWithYear === targetWithYear);
+            } else if (gNoYear === targetNoYear) {
+                const gLagLower = String(g.lag || g.Lag || '').trim().toLowerCase();
+                isMatch = !targetClubLower || !gLagLower || targetClubLower.includes(gLagLower) || gLagLower.includes(targetClubLower);
+            }
+
+            if (isMatch) {
+                const minClean = g.minut !== undefined && g.minut !== null && String(g.minut).trim() !== ''
+                    ? `${String(g.minut).replace(/\\.0$/, '').trim()}'`
+                    : '';
+                const tags = [];
+                if (notLower.includes('straff')) tags.push('straff');
+                if (g.is_gwg) tags.push('GWG');
+                const detail = [minClean, tags.length ? tags.join(', ') : ''].filter(Boolean).join(' ');
+                playerGoalsInMatch.push(detail || '⚽');
+
+                const gLag = String(g.lag || g.Lag || '').trim();
+                if (gLag) foundClubs.add(gLag);
+            }
+        });
+
+        if (playerGoalsInMatch.length > 0) {
+            totalGoals += playerGoalsInMatch.length;
+            const dateRaw = m.Datum
+                ? String(m.Datum).trim().substring(0, 10)
+                : (m.Matchdatum ? String(m.Matchdatum).trim().substring(0, 10) : `${mYearRaw}-06-15`);
+            const matchId = (m.Match_ID !== undefined && m.Match_ID !== null && String(m.Match_ID).trim() !== '')
+                ? m.Match_ID
+                : m.Matchnr;
+
+            matchedGames.push({
+                dateRaw,
+                dateDisplay: typeof window.formatDateSv === 'function' ? window.formatDateSv(dateRaw) : dateRaw,
+                home: m.Hemmalag || '',
+                away: m.Bortalag || '',
+                res: `${m.HM ?? '-'}–${m.BM ?? '-'}`,
+                count: playerGoalsInMatch.length,
+                details: playerGoalsInMatch.join(', '),
+                matchId
+            });
+        }
+    });
+
+    matchedGames.sort((a, b) => new Date(a.dateRaw) - new Date(b.dateRaw));
+
+    // 3. Fyll modalens rubrik
+    const cleanPlayerTitle = String(rawName || '').replace(/\\s*\\(\\d{4}\\)/g, '').trim();
+    const clubDisplay = clubStr || Array.from(foundClubs).join(', ') || 'Klubb saknas';
+
+    const playerEl = document.getElementById('ts-modal-player');
+    const timeEl   = document.getElementById('ts-modal-time');
+    const clubEl   = document.getElementById('ts-modal-club');
+
+    if (playerEl) playerEl.textContent = cleanPlayerTitle;
+    if (timeEl)   timeEl.textContent   = `Säsong ${targetSeason}`;
+    if (clubEl)   clubEl.textContent   = `${clubDisplay} • ${totalGoals} mål i ${matchedGames.length} ${matchedGames.length === 1 ? 'match' : 'matcher'}`;
+
+    // 4. Fyll matchtabellen (med klickbar länk till openMatchDetailsModal)
+    window._tsModalMatchIds = [];
+    if (matchedGames.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" class="px-5 py-6 text-center text-slate-500 italic">Inga målmatcher hittades i databasen för ${targetSeason}.</td></tr>`;
+    } else {
+        tbody.innerHTML = matchedGames.map((g, idx) => {
+            let matchCellHtml = `${g.home} – ${g.away}`;
+            if (g.matchId !== undefined && g.matchId !== null && typeof window.openMatchDetailsModal === 'function') {
+                const idIdx = window._tsModalMatchIds.length;
+                window._tsModalMatchIds.push(g.matchId);
+                matchCellHtml = `<span onclick="openMatchDetailsModal(window._tsModalMatchIds[${idIdx}])" class="font-semibold text-slate-800 hover:text-blue-700 hover:underline cursor-pointer transition-colors" title="Klicka för att se matchdetaljer">${g.home} – ${g.away}</span>`;
+            }
+
+            return `
+                <tr class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'} hover:bg-indigo-50/40 transition-colors">
+                    <td class="px-5 py-3 text-xs text-slate-600 whitespace-nowrap">${g.dateDisplay}</td>
+                    <td class="px-5 py-3">${matchCellHtml}</td>
+                    <td class="px-5 py-3 text-center font-mono font-bold text-slate-700 whitespace-nowrap">${g.res}</td>
+                    <td class="px-5 py-3 text-center">
+                        <span class="inline-flex items-center justify-center bg-indigo-100 text-indigo-800 font-black px-2 py-0.5 rounded-full text-xs">${g.count}</span>
+                        <span class="block text-[11px] text-slate-500 mt-0.5">${g.details}</span>
+                    </td>
+                </tr>`;
+        }).join('');
+    }
+
+    modal.classList.remove('hidden');
+};
+
+function closeScorerSeasonModal() {
+            document.getElementById('scorer-season-modal')?.classList.add('hidden');
+        }
+
+        function openScorerSeasonModal(rawName) {
+            if (!rawName || !Array.isArray(MATCH_DATA)) return;
+
+            // 1. PERSONDATA (Samma logik som i openScorerModal)
+            let personData = null;
+            if (typeof SCORER_INFO !== 'undefined' && SCORER_INFO[rawName]) {
+                personData = SCORER_INFO[rawName];
+            } else if (typeof GK_INFO !== 'undefined' && GK_INFO[rawName]) {
+                personData = GK_INFO[rawName];
+            }
+            personData = personData || {};
+
+            let fodd = personData.Född || null;
+            let avliden = personData.Avliden || personData.Avled || null;
+            let fodelseAr = personData.År || personData.Födelseår || null;
+            let kungTitlar = Array.isArray(personData.Skyttekung) ? personData.Skyttekung : [];
+            let kungSet = new Set(kungTitlar.map(t => String(t).trim()));
+
+            let isUnknownCode = /\\(999[1-9]\\)/.test(String(rawName));
+            if (fodelseAr && Number(fodelseAr) >= 9991) fodelseAr = null;
+
+            let baseName = personData.Visningsnamn || rawName;
+            let cleanName = String(baseName).replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+
+            let nyttNamnRaw = personData.NyttNamn ? String(personData.NyttNamn).trim() : "";
+            let cleanNyttNamn = nyttNamnRaw.replace(/^\\(|\\)$/g, "").trim();
+            let nyttNamnHtml = cleanNyttNamn ? ` (${cleanNyttNamn})` : "";
+
+            let yearBadge = fodelseAr
+                ? ` <span class="text-slate-400 font-normal text-xl">(${fodelseAr})</span>`
+                : (isUnknownCode ? ` <span class="text-slate-400 font-normal text-sm">(okänt födelseår)</span>` : "");
+
+            let smeknamnRaw = personData.Smeknamn ? String(personData.Smeknamn).trim() : "";
+            let nickBadge = smeknamnRaw
+                ? ` <span class="inline-flex items-center bg-sky-100 text-sky-800 text-sm sm:text-base font-semibold italic px-3 py-0.5 rounded-full ml-2 align-middle border border-sky-200">&ldquo;${smeknamnRaw}&rdquo;</span>`
+                : "";
+
+            let nameHtml = `${cleanName}${nyttNamnHtml}${yearBadge}${nickBadge}`;
+
+            if (kungTitlar.length > 0) {
+                let titleStr = kungTitlar.join(", ");
+                nameHtml += ` <span class="inline-flex items-center bg-amber-100 text-amber-700 text-[10px] uppercase font-black tracking-widest px-2 py-1 rounded-full ml-3 align-middle drop-shadow-sm border border-amber-200" title="Skyttekung ${titleStr}">👑 Vinnare</span>`;
+            }
+            document.getElementById('ssm-modal-name').innerHTML = nameHtml;
+
+            // 2. ÅLDERSBERÄKNING
+            let foddSv = fodd && typeof window.formatDateSv === 'function' ? window.formatDateSv(fodd) : (fodd || fodelseAr || "");
+            let avlidenSv = avliden && typeof window.formatDateSv === 'function' ? window.formatDateSv(avliden) : (avliden || "");
+            let ageText = "Ingen åldersdata tillgänglig";
+
+            if (fodd && typeof calculateExactAge === 'function') {
+                if (avliden) {
+                    ageText = `Född: ${foddSv} &nbsp;|&nbsp; Avled: ${avlidenSv} (Blev ${calculateExactAge(fodd, avliden)} år)`;
+                } else {
+                    let currentAge = calculateExactAge(fodd, new Date());
+                    ageText = currentAge > 100 ? `Född: ${foddSv}` : `Född: ${foddSv} &nbsp;|&nbsp; Ålder just nu: ${currentAge} år`;
+                }
+            } else if (fodelseAr) {
+                ageText = `Född år: ${fodelseAr}`;
+            }
+            document.getElementById('ssm-modal-age-text').innerHTML = ageText;
+
+            // 3. SAMLA DATA PER SÄSONG
+            const targetLower = String(rawName).trim().toLowerCase();
+            const seasonMap = {}; // { sasongKey: { sasongLabel, sortYear, clubs: Set, mal, straff, gwg, sjm, matchGoalCounts: {} } }
+
+            MATCH_DATA.forEach(match => {
+                if (!match || (match.Annullerad && !window.forceIncludeAnnulled)) return;
+
+                let sasLabel = typeof getSeasonName === 'function'
+                    ? getSeasonName(match.Säs || match.Säsong)
+                    : String(match.Säsong || match.År || '').replace(/\\.0$/, '').trim();
+                let datumStr = String(match.Datum || match.Matchdatum || '').substring(0, 10);
+                let sortYear = parseInt(datumStr.substring(0, 4), 10) || parseInt(String(match.År || sasLabel).substring(0, 4), 10) || 0;
+                let uniqueMatchId = match.Match_ID || `${datumStr}_${match.Hemmalag}_${match.Bortalag}`;
+
+                const matchGoals = match.Målskyttar || match.goals || match.Goals || [];
+                if (!Array.isArray(matchGoals) || matchGoals.length === 0) return;
+
+                matchGoals.forEach(g => {
+                    let sNotLower = String(g.not || "").toLowerCase();
+                    let skyttLower = String(g.skytt || g.skytt_visning || "").toLowerCase();
+                    let isOwn = sNotLower.includes("sjm") || sNotLower.includes("självmål") || skyttLower.includes("sjm") || skyttLower.includes("självmål");
+                    let isPen = sNotLower.includes("straff");
+
+                    let pName = String(g.skytt || g.skytt_visning || "Okänd spelare");
+                    if (isOwn) {
+                        pName = String(g.not || "").trim();
+                        if (!pName || pName.toLowerCase() === "sjm" || pName.toLowerCase() === "självmål") {
+                            pName = "Okänd spelare (Självmål)";
+                        }
+                    }
+
+                    // pName = pName.replace(/\\s*\\(\\d{4}\\)$/, "")
+                    pName = pName.replace(/,\\s*gwg/gi, "")
+                                 .replace(/\\(straff\\)/gi, "")
+                                 .trim();
+
+                    if (pName.toLowerCase() === targetLower) {
+                        if (!seasonMap[sasLabel]) {
+                            seasonMap[sasLabel] = {
+                                sasong: sasLabel,
+                                sortYear,
+                                clubs: new Set(),
+                                mal: 0,
+                                straff: 0,
+                                gwg: 0,
+                                sjm: 0,
+                                matchGoalCounts: {}
+                            };
+                        }
+                        const rec = seasonMap[sasLabel];
+
+                        let spelarensLag = g.lag || g.Lag || '';
+                        if (spelarensLag === 'H') spelarensLag = match.Hemmalag;
+                        if (spelarensLag === 'B') spelarensLag = match.Bortalag;
+                        if (isOwn) {
+                            spelarensLag = (spelarensLag === match.Hemmalag) ? match.Bortalag : match.Hemmalag;
+                        }
+                        if (spelarensLag) rec.clubs.add(spelarensLag);
+
+                        if (isOwn) {
+                            rec.sjm++;
+                        } else {
+                            rec.mal++;
+                            if (isPen) rec.straff++;
+                            if (g.is_gwg) rec.gwg++;
+                            rec.matchGoalCounts[uniqueMatchId] = (rec.matchGoalCounts[uniqueMatchId] || 0) + 1;
+                        }
+                    }
+                });
+            });
+
+            // Sortera säsonger (nyast överst – byt a/b om du vill ha äldst överst)
+            const seasons = Object.values(seasonMap).sort((a, b) => b.sortYear - a.sortYear || b.sasong.localeCompare(a.sasong));
+
+            // 4. SUMMERING & TABELLBYGGE
+            let totMal = 0, totMatcherMedMal = 0, totStraff = 0, totGwg = 0, totSjm = 0, bestMatchEver = 0;
+            const allClubs = new Set();
+
+            const rowsHTML = seasons.map((s, idx) => {
+                const matchCounts = Object.values(s.matchGoalCounts);
+                const matcherMedMal = matchCounts.length;
+                const maxInMatch = matchCounts.length > 0 ? Math.max(...matchCounts) : 0;
+
+                totMal += s.mal;
+                totMatcherMedMal += matcherMedMal;
+                totStraff += s.straff;
+                totGwg += s.gwg;
+                totSjm += s.sjm;
+                if (maxInMatch > bestMatchEver) bestMatchEver = maxInMatch;
+                s.clubs.forEach(c => allClubs.add(c));
+
+                const isKungSeason = kungSet.has(s.sasong) || kungSet.has(String(s.sortYear));
+                const rowBg = isKungSeason
+                    ? 'bg-amber-50/80 hover:bg-amber-100/70'
+                    : (idx % 2 === 0 ? 'bg-white hover:bg-blue-50/50' : 'bg-slate-50 hover:bg-blue-50/50');
+
+                const sasBadge = isKungSeason
+                    ? `${s.sasong} <span title="Skyttekung denna säsong">👑</span>`
+                    : s.sasong;
+
+                return `
+                    <tr class="${rowBg} border-b border-slate-100 transition-colors">
+                        <td class="px-3 py-2.5 font-bold text-slate-800 whitespace-nowrap">${sasBadge}</td>
+                        <td class="px-3 py-2.5 text-xs font-medium text-slate-700">${Array.from(s.clubs).join(', ') || '-'}</td>
+                        <td class="px-3 py-2.5 text-center font-black text-indigo-700 bg-indigo-50/30">${s.mal}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-700">${matcherMedMal}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${s.straff > 0 ? s.straff : '-'}</td>
+                        <td class="px-3 py-2.5 text-center text-slate-600">${s.gwg > 0 ? s.gwg : '-'}</td>
+                        <td class="px-3 py-2.5 text-center text-xs font-semibold text-slate-600">${maxInMatch > 0 ? maxInMatch + ' mål' : '-'}</td>
+                        <td class="px-3 py-2.5 text-center text-xs text-rose-600">${s.sjm > 0 ? s.sjm : '-'}</td>
+                    </tr>`;
+            }).join('');
+
+            const summaryPills = `
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+                    <div class="bg-white rounded-lg border border-slate-200 p-3 text-center shadow-sm">
+                        <div class="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Totalt mål</div>
+                        <div class="text-xl font-black text-indigo-700">${totMal}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-slate-200 p-3 text-center shadow-sm">
+                        <div class="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Säsonger med mål</div>
+                        <div class="text-xl font-black text-slate-800">${seasons.length}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-slate-200 p-3 text-center shadow-sm">
+                        <div class="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Matcher med mål</div>
+                        <div class="text-xl font-black text-slate-800">${totMatcherMedMal}</div>
+                    </div>
+                    <div class="bg-white rounded-lg border border-slate-200 p-3 text-center shadow-sm">
+                        <div class="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Klubbar</div>
+                        <div class="text-xl font-black text-slate-800">${allClubs.size}</div>
+                    </div>
+                </div>`;
+
+            const tableHTML = seasons.length === 0
+                ? `<div class="bg-white rounded-lg border border-slate-200 p-8 text-center text-slate-500 font-semibold">Inga registrerade mål hittades för denna spelare.</div>`
+                : `${summaryPills}
+                <div class="bg-white rounded-lg border border-slate-200 overflow-x-auto shadow-sm">
+                    <table class="w-full text-sm">
+                        <thead class="bg-slate-800 text-white text-xs uppercase tracking-wider">
+                            <tr>
+                                <th class="px-3 py-3 text-left">Säsong</th>
+                                <th class="px-3 py-3 text-left">Klubb(ar)</th>
+                                <th class="px-3 py-3 text-center bg-indigo-700">Mål</th>
+                                <th class="px-3 py-3 text-center" title="Antal matcher där spelaren gjort minst ett mål">Målmatcher</th>
+                                <th class="px-3 py-3 text-center">Straff</th>
+                                <th class="px-3 py-3 text-center">GWG</th>
+                                <th class="px-3 py-3 text-center" title="Flest mål i en enskild match under säsongen">Bästa match</th>
+                                <th class="px-3 py-3 text-center" title="Självmål">Sjm</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rowsHTML}</tbody>
+                        <tfoot class="bg-slate-100 font-extrabold text-slate-800 border-t-2 border-slate-300">
+                            <tr>
+                                <td class="px-3 py-2.5">Totalt (${seasons.length} säs)</td>
+                                <td class="px-3 py-2.5 text-xs font-semibold text-slate-600">${allClubs.size} klubb(ar)</td>
+                                <td class="px-3 py-2.5 text-center text-indigo-700">${totMal}</td>
+                                <td class="px-3 py-2.5 text-center">${totMatcherMedMal}</td>
+                                <td class="px-3 py-2.5 text-center">${totStraff}</td>
+                                <td class="px-3 py-2.5 text-center">${totGwg}</td>
+                                <td class="px-3 py-2.5 text-center text-xs">${bestMatchEver > 0 ? bestMatchEver + ' mål' : '-'}</td>
+                                <td class="px-3 py-2.5 text-center text-rose-600">${totSjm > 0 ? totSjm : '-'}</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>`;
+
+            const modalBody = document.getElementById('ssm-modal-body');
+            modalBody.innerHTML = tableHTML;
+            document.getElementById('scorer-season-modal').classList.remove('hidden');
+            modalBody.scrollTop = 0;
+        }
+
+// ==========================================
+// MODAL-MOTOR FÖR SKYTTELIGAN
+// ==========================================
+function openTsModal(playerName) {
+    if (typeof MATCH_DATA === 'undefined') return;
+
+    let type = document.getElementById('ts-time-type').value;
+    let timeVal = document.getElementById('ts-time-value').value;
+    let clubFilter = document.getElementById('ts-club-value').value;
+    let timeLabel = document.getElementById('ts-time-value').options[document.getElementById('ts-time-value').selectedIndex].text;
+
+    let modalBody = document.getElementById('ts-modal-body');
+    let playerMatches = [];
+
+    // Fiska upp matcherna
+    MATCH_DATA.forEach(m => {
+        if (m.Annullerad) return;
+
+        let matchTime = null;
+        if (type === 'season') {
+            matchTime = String(m.Säs || m.Säsnr || '').replace(/\\.0$/, '').trim();
+        } else {
+            let y = parseInt(String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim(), 10);
+            if (!isNaN(y)) matchTime = String(Math.floor(y / 10) * 10);
+        }
+
+        if (matchTime !== String(timeVal)) return;
+
+        let matchGoals = m.Målskyttar || m.goals || m.Goals || [];
+        let goalsByPlayer = 0;
+        let pClub = "";
+        
+        matchGoals.forEach(g => {
+            let pName = g.skytt || g.skytt_visning;
+            if (!pName || pName !== playerName) return;
+            
+            let c = g.lag;
+            if (clubFilter !== 'ALL' && c !== clubFilter) return;
+            
+            goalsByPlayer++;
+            pClub = c;
+        });
+
+        if (goalsByPlayer > 0) {
+            let datum = String(m.Datum || m.Matchdatum || "");
+            if (datum.length > 10) datum = datum.substring(0, 10);
+            
+            playerMatches.push({
+                datum: datum,
+                home: m.Hemmalag,
+                away: m.Bortalag,
+                hg: m.HM,
+                bg: m.BM,
+                goals: goalsByPlayer,
+                club: pClub
+            });
+        }
+    });
+
+    // Sortera matcherna äldst först (kronologiskt)
+    playerMatches.sort((a, b) => String(a.datum).localeCompare(String(b.datum)));
+
+    // ==========================================
+    // Popullera Modal-Header (Hämtar årtal via SCORER_INFO)
+    // ==========================================
+    
+    // 1. Slå upp spelaren i din officiella databas
+    let personData = null;
+    if (typeof SCORER_INFO !== 'undefined' && SCORER_INFO[playerName]) {
+        personData = SCORER_INFO[playerName];
+    } else if (typeof GK_INFO !== 'undefined' && GK_INFO[playerName]) {
+        personData = GK_INFO[playerName]; 
+    }
+    personData = personData || {};
+
+    let fodelseAr = personData.År || personData.Födelseår || null; 
+    let baseName = personData.Visningsnamn || playerName;
+
+    // 2. Tvätta namnet stenhårt från gamla parenteser
+    let cleanName = String(baseName).replace(/\\s*\\(\\d{4}\\)/g, "").replace(/\\(\\s*\\)/g, "").trim();
+    
+    // 3. Reservplan: Låg året inbakat i själva söksträngen? (T.ex. från äldre inläsningar)
+    if (!fodelseAr) {
+        let yrMatch = playerName.match(/\\((\\d{4})\\)/);
+        if (yrMatch) fodelseAr = yrMatch[1];
+    }
+
+    // 4. Skriv ut rubriken
+    let headerName = fodelseAr ? `${cleanName} (${fodelseAr})` : cleanName;
+    
+    document.getElementById('ts-modal-player').textContent = headerName;
+    document.getElementById('ts-modal-time').textContent = timeLabel;
+    
+    let uniqueClubs = Array.from(new Set(playerMatches.map(pm => pm.club))).join(", ");
+    document.getElementById('ts-modal-club').textContent = clubFilter !== 'ALL' ? clubFilter : uniqueClubs;
+
+    // Bygg HTML för listan av matcher i modalen
+    modalBody.innerHTML = playerMatches.map(pm => {
+        let isHome = (pm.club === pm.home);
+        let homeClass = isHome ? "font-black text-indigo-900" : "text-slate-600";
+        let awayClass = !isHome ? "font-black text-indigo-900" : "text-slate-600";
+        
+        return `
+        <tr class="hover:bg-indigo-50/30 border-b border-slate-100 last:border-0 transition-colors">
+            <td class="px-5 py-4 text-xs font-bold text-slate-500 whitespace-nowrap">${pm.datum}</td>
+            <td class="px-5 py-4 text-sm">
+                <span class="${homeClass}">${pm.home}</span> <span class="text-slate-400 mx-1">-</span> <span class="${awayClass}">${pm.away}</span>
+            </td>
+            <td class="px-5 py-4 text-center text-sm font-black bg-slate-50/50 text-slate-700 tracking-widest">${pm.hg} - ${pm.bg}</td>
+            <td class="px-5 py-4 text-center">
+                <span class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-indigo-100 text-indigo-700 font-black text-lg shadow-sm border border-indigo-200">
+                    ${pm.goals}
+                </span>
+            </td>
+        </tr>`;
+    }).join("");
+
+    // Visa Modalen
+    document.getElementById('ts-match-modal').classList.remove('hidden');
+}
+
+// ==========================================
+// 1. INITIERA MÅLSKYTTAR
+// ==========================================
+function initScorers() {
+    if (typeof MATCH_DATA === 'undefined' || MATCH_DATA.length === 0) return;
+    
+    const seasonSelect = document.getElementById('scorer-season');
+    if (seasonSelect) {
+        const rawSeasons = [...new Set(MATCH_DATA.map(m => String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim()))]
+            .filter(Boolean).sort().reverse();
+            
+        seasonSelect.innerHTML = '<option value="ALL">Alla säsonger</option>';
+        rawSeasons.forEach(rawYear => {
+            let displayYear = rawYear;
+            if (/^\\d{4}$/.test(rawYear)) {
+                let num = parseInt(rawYear, 10);
+                if (num < 1959) displayYear = num + "/" + (num + 1).toString().slice(2);
+            }
+            const opt = document.createElement('option');
+            opt.value = rawYear; 
+            opt.textContent = displayYear; 
+            seasonSelect.appendChild(opt);
+        });
+    }
+    renderScorers();
+}
+
+// ==========================================
+// MODAL FÖR MOTSTÅNDARSKRÄCKEN
+// ==========================================
+function closeOpponentTerrorModal() {
+    let m = document.getElementById('opponent-terror-modal');
+    if (m) m.classList.add('hidden');
+}
+
+window.openOpponentTerrorModal = function(rawName) {
+    let baseName = rawName;
+    if (typeof SCORER_INFO !== 'undefined' && SCORER_INFO[rawName]) {
+        baseName = SCORER_INFO[rawName].Visningsnamn || rawName;
+    }
+    let cleanName = String(baseName).replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+    
+    document.getElementById('terror-modal-name').innerHTML = cleanName;
+    
+    // 1. Samla mål och år per motståndare
+    let victims = {}; // Struktur: { 'AIK': { count: 3, years: Set([2018, 2021]) } }
+    let searchName = String(rawName).trim().toLowerCase();
+    
+    if (typeof MATCH_DATA !== 'undefined') {
+        MATCH_DATA.forEach(match => {
+            if (!match || match.Annullerad) return;
+            const matchGoals = match.Målskyttar || match.goals || match.Goals || [];
+            
+            // Hämta matchår från antingen match.År, Säsong eller Datum
+            let mYear = parseInt(String(match.År || match.Säsong || (match.Datum ? String(match.Datum).substring(0, 4) : '')).replace('.0', '').trim(), 10);
+            
+            matchGoals.forEach(g => {
+                let sNotLower = (g.not || "").toLowerCase();
+                let skyttLower = (g.skytt || g.skytt_visning || "").toLowerCase();
+                let isOwn = sNotLower.includes("sjm") || sNotLower.includes("självmål") || skyttLower.includes("sjm") || skyttLower.includes("självmål");
+                
+                let pName = String(g.skytt || g.skytt_visning || "Okänd spelare");
+                if (isOwn) {
+                    pName = String(g.not || "").trim();
+                }
+                
+                pName = pName.replace(/\\s*\\(\\d{4}\\)$/, "").replace(/,\\s*gwg/gi, "").replace(/\\(straff\\)/gi, "").trim();
+                
+                if (pName.toLowerCase() === searchName) {
+                    let spelarens_lag = g.lag;
+                    if (isOwn) {
+                        spelarens_lag = (g.lag === match.Hemmalag) ? match.Bortalag : match.Hemmalag;
+                    }
+                    let opponent = (spelarens_lag === match.Hemmalag) ? match.Bortalag : match.Hemmalag;
+                    
+                    if (opponent) {
+                        if (!victims[opponent]) {
+                            victims[opponent] = { count: 0, years: new Set() };
+                        }
+                        victims[opponent].count++;
+                        if (!isNaN(mYear) && mYear > 1900) {
+                            victims[opponent].years.add(mYear);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // 2. Sortera och formatera år
+    let sortedVictims = Object.keys(victims).map(opp => {
+        let yrArr = Array.from(victims[opp].years).sort((a, b) => a - b);
+        let periodStr = "-";
+        if (yrArr.length === 1) {
+            periodStr = `${yrArr[0]}`;
+        } else if (yrArr.length > 1) {
+            periodStr = `${yrArr[0]}–${yrArr[yrArr.length - 1]}`;
+        }
+
+        return {
+            team: opp,
+            goals: victims[opp].count,
+            period: periodStr
+        };
+    });
+
+    // Sortera: Flest mål överst, därefter alfabetiskt
+    sortedVictims.sort((a, b) => b.goals - a.goals || a.team.localeCompare(b.team, 'sv'));
+
+    // 3. Uppdatera rubriken
+    document.getElementById('terror-modal-summary').innerText = `${sortedVictims.length} DRABBADE KLUBBAR`;
+
+    // 4. Bygg tabellrader
+    let rowsHtml = sortedVictims.map(v => `
+        <tr class="hover:bg-rose-50 transition-colors border-b border-slate-100">
+            <td class="px-5 py-2.5 font-bold text-slate-700 w-1/2 align-middle">${v.team}</td>
+            <td class="px-5 py-2.5 text-center text-xs font-semibold text-slate-500 w-1/4 align-middle whitespace-nowrap">${v.period}</td>
+            <td class="px-5 py-2.5 text-right font-black text-rose-700 text-lg w-1/4 align-middle">${v.goals}</td>
+        </tr>
+    `).join('');
+    
+    document.getElementById('terror-modal-list').innerHTML = rowsHtml;
+    
+    // 5. Visa modalen
+    let m = document.getElementById('opponent-terror-modal');
+    if (m) m.classList.remove('hidden');
+};
+
+// ==========================================
+// HANTERA FLIK-VÄXLING (UI & Logik)
+// ==========================================
+function setScorerTabMode(mode) {
+    window.scorer_mode = mode; // Uppdaterar logiken för tabellen
+    
+    const btnTotal = document.getElementById('btn-mode-total');
+    const btnOpp = document.getElementById('btn-mode-opp');
+    
+    if (!btnTotal || !btnOpp) return;
+
+    // Återställ standardklasser för BÅDA
+    btnTotal.className = "px-5 py-2 text-sm font-bold rounded-md transition-all";
+    btnOpp.className = "px-5 py-2 text-sm font-bold rounded-md transition-all";
+
+    // Applicera Aktiv vs Inaktiv stil
+    if (mode === 'total') {
+        btnTotal.classList.add('bg-blue-600', 'text-white', 'shadow-sm');
+        btnOpp.classList.add('text-slate-500', 'hover:text-slate-800', 'hover:bg-slate-200');
+    } else {
+        btnOpp.classList.add('bg-blue-600', 'text-white', 'shadow-sm');
+        btnTotal.classList.add('text-slate-500', 'hover:text-slate-800', 'hover:bg-slate-200');
+    }
+
+    // Nollställ eventuell sökning för att undvika förvirring när man byter vy
+    let searchBox = document.getElementById('scorer-search');
+    if (searchBox) searchBox.value = '';
+
+    renderScorers(); // Rita om tabellen med den nya vyn!
+}
+
+// ==========================================
+// 2. HUVUDMOTOR FÖR MÅLSKYTTAR OCH UTVISNINGAR
+// ==========================================
+function renderScorers() {
+    const mode = window.scorer_mode || 'total';
+    const season = window.scorer_season || 'ALL';
+    const fas = window.scorer_fas || 'ALL';
+    const venue = window.scorer_venue || 'ALL';
+    const half = window.scorer_half || 'ALL';
+    const type = window.scorer_type || 'NO_OWN'; 
+    const includeAnnulled = document.getElementById('toggle-annulled-scorers')?.checked || window.forceIncludeAnnulled || false;
+    const searchRaw = document.getElementById('scorer-search')?.value.toLowerCase().trim() || '';
+
+    // ==========================================
+    // NYTT: SMART DEFAULT-SORTERING FÖR HATTRICKS
+    // ==========================================
+    if (window.last_scorer_half !== half) {
+        if (half === 'HAT_TRICK') {
+            window.scorer_sortCol = 'matcher'; // 'matcher' är den interna nyckeln för Målmatcher
+            window.scorer_sortAsc = false;     // Flest överst
+        } else if (window.last_scorer_half === 'HAT_TRICK') {
+            // Återställ till 'mal' (Totala mål) om vi byter TILLBAKA från Hattrick
+            window.scorer_sortCol = 'mal';
+            window.scorer_sortAsc = false;
+        }
+        window.last_scorer_half = half;
+    }
+    
+    // Säkerhets-fallback om ingen sortering är vald från början
+    if (!window.scorer_sortCol) {
+        window.scorer_sortCol = 'mal';
+        window.scorer_sortAsc = false;
+    }
+    // ==========================================
+    
+    const stats = {};
+
+    if (typeof MATCH_DATA === 'undefined' || MATCH_DATA.length === 0) return;
+
+    MATCH_DATA.forEach(match => {
+        if (!match) return;
+        if (match.Annullerad && !includeAnnulled) return;
+        
+        let checkYear = String(match.År || match.Säsong || '').replace(/\\.0$/, '').trim();
+        let checkSas = String(match.Säs || '').trim();
+        let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear)+1).toString().slice(2) : ""; 
+        
+        if (season !== 'ALL') {
+            if (checkYear !== season && checkSas !== season && checkHybrid !== season) return;
+        }
+
+        if (fas !== 'ALL') {
+            let note = String(match.NOT || '').toLowerCase();
+            if (fas === 'GRUND' && note.includes("mästerskap")) return; 
+            if (fas === 'MASTER' && !note.includes("mästerskap")) return;
+        }
+        
+        let hm = parseInt(match.HM, 10);
+        let bm = parseInt(match.BM, 10);
+        if (isNaN(hm) || isNaN(bm)) return; 
+
+        const uniqueMatchId = match.Match_ID || `${match.Datum}_${match.Hemmalag}_${match.Bortalag}`;
+        const currentSeasonStr = checkSas || String(match.Säsong || '').replace(/\\.0$/, '').trim() || checkYear;
+
+        // --- MÅLHANTERING ---
+        const matchGoals = match.Målskyttar || match.goals || match.Goals || [];
+        
+        const playerGoalsInMatch = {};
+        let matchHasOwnGoal = false; // <-- NYTT
+        matchGoals.forEach(g => {
+            let sNotLower = (g.not || "").toLowerCase();
+            let isOwn = sNotLower.includes("sjm") || sNotLower.includes("självmål");
+            if (isOwn) matchHasOwnGoal = true; // <-- NYTT
+            let pName = g.skytt || g.skytt_visning || "";
+            if (isOwn) {
+                pName = (g.not || "").trim();
+                // NYTT: Tvätta bort GWG så att matchens mål kopplas till rätt spelare!
+                pName = pName.replace(/,\\s*GWG/gi, '').trim(); 
+                
+                if (!pName || pName.toLowerCase() === "sjm" || pName.toLowerCase() === "självmål") pName = "Okänd spelare (Självmål)";
+            }
+            if (!pName) pName = "Okänd spelare";
+            playerGoalsInMatch[pName] = (playerGoalsInMatch[pName] || 0) + 1;
+        });
+
+        matchGoals.forEach(g => {
+            const isHome = g.lag === match.Hemmalag;
+            const notLower = (g.not || "").toLowerCase();
+            const skyttLower = (g.skytt || g.skytt_visning || "").toLowerCase();
+            
+            const isOwnGoal = notLower.includes("sjm") || notLower.includes("självmål") || skyttLower.includes("sjm") || skyttLower.includes("självmål");
+            const isPenalty = notLower.includes("straff");
+            const opponent = isHome ? match.Bortalag : match.Hemmalag;
+            
+            let teamGoals = isHome ? hm : bm;
+            let oppGoals = isHome ? bm : hm;
+            let isWin = teamGoals > oppGoals;
+            let isLoss = teamGoals < oppGoals;
+            let isDraw = teamGoals === oppGoals;
+
+            let minNum = 0;
+            if (g.minut) {
+                const matchMin = String(g.minut).match(/\\d+/);
+                if (matchMin) minNum = parseInt(matchMin[0], 10);
+            }
+
+            let realShooterName = g.skytt || g.skytt_visning || "Okänd spelare";
+            let cleanDisplayName = realShooterName.replace(/\\s*\\(\\d{4}\\)$/, '').replace(/\\s+\\d{4}$/, '').trim();
+            let displayNamn = cleanDisplayName;
+            
+            if (isOwnGoal) {
+                if (type === 'ALL' && mode === 'total') {
+                    realShooterName = "Självmål (Samlade)";
+                    displayNamn = `<span class="text-rose-500 font-bold">Självmål (Samlade)</span>`;
+                } else {
+                    let sNot = (g.not || "").trim();
+                    
+                    // NYTT: Tvätta bort ", GWG" direkt när vi läser av anteckningen!
+                    sNot = sNot.replace(/,\\s*GWG/gi, '').trim();
+                    
+                    if (!sNot || sNot.toLowerCase() === "självmål" || sNot.toLowerCase() === "sjm") {
+                        realShooterName = "Okänd spelare (Självmål)";
+                        displayNamn = `Okänd spelare <span class="text-xs text-rose-500 font-normal ml-1">(Självmål)</span>`;
+                    } else {
+                        realShooterName = sNot;
+                        let cleanSnot = sNot.replace(/\\s*\\(\\d{4}\\)$/, '').replace(/\\s+\\d{4}$/, '').trim();
+                        displayNamn = `${cleanSnot} <span class="text-xs text-rose-500 font-normal ml-1">(Självmål)</span>`;
+                    }
+                }
+            }
+
+            if (venue === 'HOME' && !isHome) return;
+            if (venue === 'AWAY' && isHome) return;
+            if (half === 'HAT_TRICK' && (isOwnGoal || (playerGoalsInMatch[realShooterName] || 0) < 3)) return;
+            if (half === '1' && (minNum === 0 || minNum > 45)) return;
+            if (half === '2' && (minNum === 0 || minNum <= 45)) return;
+            if (half === 'FIRST_15' && (minNum === 0 || minNum > 15)) return;
+            if (half === 'LAST_15' && (minNum === 0 || minNum < 76)) return;
+            if (half === 'FIRST_GOAL' && g !== matchGoals[0]) return;
+            if (half === 'LAST_GOAL' && g !== matchGoals[matchGoals.length - 1]) return;
+            if (half === 'OUTCOME_WIN' && !isWin) return;
+            if (half === 'OUTCOME_LOSS' && !isLoss) return;
+            if (half === 'OUTCOME_DRAW' && !isDraw) return;
+            if ((type === 'NO_OWN' || type === 'utv' || type === 'UTV') && isOwnGoal) return;
+            if (type === 'GWG' && !g.is_gwg) return;
+            if (type === 'PENALTY' && !isPenalty) return;
+            if (type === 'OWN' && !isOwnGoal) return;
+
+            // ==========================================
+            // NYTT: ENMANSARMÉN (SOLE_SCORER)
+            // ==========================================
+            if (type === 'SOLE_SCORER') {
+                if (matchHasOwnGoal) return; // Diska matchen direkt om ett självmål skedde
+                if (playerGoalsInMatch[realShooterName] !== matchGoals.length) return; // Diska om spelaren inte gjorde ALLA mål i matchen
+            }
+            
+            let pInfo = (typeof SCORER_INFO !== 'undefined' && SCORER_INFO[realShooterName])
+                ? SCORER_INFO[realShooterName]
+                : ((typeof GK_INFO !== 'undefined' && GK_INFO[realShooterName]) ? GK_INFO[realShooterName] : null);
+            let pExtra = pInfo ? `${pInfo.NyttNamn || ''} ${pInfo.Smeknamn || ''}` : '';
+
+            let searchString = mode === 'total'
+                ? `${realShooterName} ${pExtra} ${g.lag}`.toLowerCase()
+                : `${realShooterName} ${pExtra} ${opponent}`.toLowerCase();
+            if (searchRaw && !searchString.includes(searchRaw)) return;
+
+            const baseKey = realShooterName; 
+            const key = mode === 'total' ? baseKey : `${baseKey}_${opponent}`;
+
+            if (!stats[key]) {
+                stats[key] = {
+                    baseNyckel: baseKey,
+                    namnVisning: displayNamn,
+                    isOwnTracker: isOwnGoal,
+                    klubbar: new Set(),
+                    motstandare: opponent,
+                    mal: 0, gwg: 0, straffar: 0, utv: 0,
+                    mal_i_utv_matcher: 0, // <--- NYTT: Denna MÅSTE finnas med här!
+                    sasonger: new Set(),
+                    matcher: new Set(),
+                    scoredInWin: false, scoredInLoss: false, scoredInDraw: false
+                };
+            }
+
+            stats[key].mal += 1;
+            if (g.is_gwg) stats[key].gwg += 1;
+            if (isPenalty) stats[key].straffar += 1;
+            if (isWin) stats[key].scoredInWin = true;
+            if (isLoss) stats[key].scoredInLoss = true;
+            if (isDraw) stats[key].scoredInDraw = true;
+            // ISOLERING: Mål-loopen får inte smutsa ner data när vi tittar på Utvisningar
+            if (type !== 'utv' && type !== 'UTV') {
+                if (g.lag) stats[key].klubbar.add(g.lag);
+                if (currentSeasonStr) stats[key].sasonger.add(currentSeasonStr);
+                stats[key].matcher.add(uniqueMatchId);
+            }
+            
+            // --- NYTT: Fånga självmålsklubbarna och spara dem i stats-objektet ---
+            if (isOwnGoal) {
+                let gynnad = String(g.lag).trim();
+                let hemmalag = String(match.Hemmalag).trim();
+                let bortalag = String(match.Bortalag).trim();
+                let drabbad = (gynnad === hemmalag) ? bortalag : hemmalag;
+                
+                if (!stats[key].sjm_drabbad) stats[key].sjm_drabbad = new Set();
+                if (!stats[key].sjm_gynnad) stats[key].sjm_gynnad = new Set();
+                
+                if (drabbad) stats[key].sjm_drabbad.add(drabbad);
+                if (gynnad) stats[key].sjm_gynnad.add(gynnad);
+            }
+            stats[key].matcher.add(uniqueMatchId);
+        });
+
+        // ==========================================
+        // NYTT: SMARTARE UTVISNINGSHANTERING (Skottsäker version)
+        // ==========================================
+        const matchUtv = match.Utvisningar || [];
+        matchUtv.forEach(u => {
+            let rawU = String(u.Namn || "").trim();
+            
+            // 1. DATAEXTRAKTION (Med säkerhetskontroller)
+            let isHome = (u.Klubb === match.Hemmalag);
+            
+            let hmNumForUtv = parseInt(match.HM, 10);
+            let bmNumForUtv = parseInt(match.BM, 10);
+            
+            let isWin = false, isLoss = false, isDraw = false;
+            if (!isNaN(hmNumForUtv) && !isNaN(bmNumForUtv)) {
+                let teamGoals = isHome ? hmNumForUtv : bmNumForUtv;
+                let oppGoals = isHome ? bmNumForUtv : hmNumForUtv;
+                isWin = teamGoals > oppGoals;
+                isLoss = teamGoals < oppGoals;
+                isDraw = teamGoals === oppGoals;
+            }
+
+            let minNum = 0;
+            if (u.Minut) {
+                // Se till att dina backslashes (\\d+) överlever Python-exporten
+                const utvMin = String(u.Minut).match(/\\d+/);
+                if (utvMin) minNum = parseInt(utvMin[0], 10);
+            }
+
+            // ==========================================
+            // NYTT: HEMMA/BORTA-FILTER FÖR UTVISNINGAR
+            // ==========================================
+            if (venue === 'HOME' && !isHome) return;
+            if (venue === 'AWAY' && isHome) return;
+            
+            // 2. FILTER APPLICERAS BARA OM TYPE ÄR UTV
+            if (type === 'utv' || type === 'UTV') {
+                if (half === '1' && (minNum === 0 || minNum > 45)) return;
+                if (half === '2' && (minNum === 0 || minNum <= 45)) return;
+                if (half === 'FIRST_15' && (minNum === 0 || minNum > 15)) return;
+                if (half === 'LAST_15' && (minNum === 0 || minNum < 76)) return;
+                if (half === 'OUTCOME_WIN' && !isWin) return;
+                if (half === 'OUTCOME_LOSS' && !isLoss) return;
+                if (half === 'OUTCOME_DRAW' && !isDraw) return;
+            }
+
+            // 3. SKAPA SPELARE I STATS
+            let baseKey = rawU;
+            let utvOpponent = isHome ? match.Bortalag : match.Hemmalag;
+                        
+            // ÄNDRING: Klassisk strängsammansättning ("+") istället för backticks!
+            let key = mode === 'total' ? baseKey : baseKey + "_" + utvOpponent;
+
+            let utvSearchStr = mode === 'total'
+                ? (rawU + " " + (u.Klubb || "")).toLowerCase()
+                : (rawU + " " + (u.Klubb || "") + " " + (utvOpponent || "")).toLowerCase();
+            if (searchRaw && !utvSearchStr.includes(searchRaw)) return;
+
+            if (!stats[key]) {
+                stats[key] = {
+                    baseNyckel: baseKey,
+                    namnVisning: typeof window.formatPersonName === 'function' ? window.formatPersonName(rawU) : rawU,
+                    isOwnTracker: false,
+                    klubbar: new Set(),
+                    motstandare: utvOpponent,
+                    mal: 0, gwg: 0, straffar: 0, utv: 0,
+                    mal_i_utv_matcher: 0,
+                    sasonger: new Set(),
+                    matcher: new Set(),
+                    scoredInWin: false, scoredInLoss: false, scoredInDraw: false
+                };
+            } else if (stats[key].utv === undefined) {
+                stats[key].utv = 0;
+                stats[key].mal_i_utv_matcher = 0;
+            }
+            
+            stats[key].utv++;
+            
+            // 4. MÅL I SAMMA MATCH (Säker loop med avancerad namntvätt)
+            let goalsInThisMatch = 0;
+            const matchGoalsForUtv = match.Målskyttar || match.goals || match.Goals || [];
+            
+            matchGoalsForUtv.forEach(g => {
+                let s_skytt = String(g.skytt || g.skytt_visning || "").toLowerCase();
+                let s_not = String(g.not || "").toLowerCase();
+                let isUtvSjm = s_not.includes("sjm") || s_not.includes("självmål") || s_skytt.includes("sjm") || s_skytt.includes("självmål");
+                
+                // Hämta målskytten
+                let gName = String(g.skytt || g.skytt_visning || "").trim();
+                
+                // Tvätta målskyttens namn (Bort med (År), GWG, Straff)
+                gName = gName.replace(/\\s*\\(\\d{4}\\)$/, "").replace(/,\\s*gwg/gi, "").replace(/\\(straff\\)/gi, "").trim();
+                
+                // Hämta den utvisades namn
+                let cleanUName = String(rawU).replace(/\\s*\\(\\d{4}\\)$/, "").trim();
+                
+                // Matcha! (Vi kör toLowerCase för säkerhets skull)
+                if (gName.toLowerCase() === cleanUName.toLowerCase() && !isUtvSjm) {
+                    goalsInThisMatch++;
+                }
+            });
+            
+            stats[key].mal_i_utv_matcher += goalsInThisMatch;
+
+            // ==========================================
+            // ISOLERING: Utvisnings-loopen får inte smutsa ner 
+            // klubbar, säsonger och matcher när vi tittar på Mål!
+            // ==========================================
+            if (type === 'utv' || type === 'UTV') {
+                if (!stats[key].utv_klubbar) stats[key].utv_klubbar = new Set();
+                if (u.Klubb) stats[key].utv_klubbar.add(u.Klubb);
+                if (u.Klubb) stats[key].klubbar.add(u.Klubb); // Säker att köra här inne i karantänen
+                
+                let utvSeasonStr = checkSas || String(match.Säsong || '').replace(/\\.0$/, '').trim() || checkYear;
+                if (utvSeasonStr) stats[key].sasonger.add(utvSeasonStr);
+                
+                // ÄNDRING: Klassisk strängsammansättning ("+") istället för backticks!
+                let uId = match.Match_ID || match.Datum + "_" + match.Hemmalag + "_" + match.Bortalag;
+                if (uId) stats[key].matcher.add(uId);
+            }
+        }); // <-- Stänger matchUtv.forEach (utvisningarna i matchen)
+
+    }); // <--- BINGO! HÄR ÄR DEN SAKNADE PARENTESEN! Den stänger loopen för alla matcher!
+
+    let filteredStats = Object.values(stats); // (Säkerställ att denna rad finns här, så att vi kan filtrera listan nedan)
+
+    // ==========================================
+    // RÖDA KORT-FILTRERING (Körs innan sorteringen!)
+    // ==========================================
+    if (type === 'utv' || type === 'UTV') {
+        filteredStats = filteredStats.filter(s => s.utv !== undefined && s.utv > 0);
+    } else {
+        // Om vi INTE tittar på utvisningar, MÅSTE vi kasta bort spelare som har 0 mål i det valda filtret!
+        // (Annars dyker spelare som bara har röda kort upp som "spöken" med 0 i målkolumnen)
+        filteredStats = filteredStats.filter(s => s.mal > 0);
+
+        // De befintliga vinst/förlust-filtren
+        if (half === 'PLAYER_ONLY_WINS') {
+            filteredStats = filteredStats.filter(s => s.scoredInWin && !s.scoredInLoss && !s.scoredInDraw);
+        } else if (half === 'PLAYER_NO_LOSS') {
+            filteredStats = filteredStats.filter(s => !s.scoredInLoss);
+        }
+    }
+
+    // ==========================================
+    // SORTERINGSLOGIK
+    // ==========================================
+    const sortedStats = filteredStats.sort((a, b) => {
+        let valA, valB;
+        let col = window.scorer_sortCol;
+
+        if (col === 'namnVisning') {
+            valA = a.namnVisning.replace(/<[^>]*>?/gm, '');
+            valB = b.namnVisning.replace(/<[^>]*>?/gm, '');
+            return window.scorer_sortAsc ? valA.localeCompare(valB, 'sv') : valB.localeCompare(valA, 'sv');
+        } else if (col === 'klubbar' || col === 'motstandare') {
+            let arrA = (type === 'utv' || type === 'UTV') ? (a.utv_klubbar || new Set()) : a.klubbar;
+            let arrB = (type === 'utv' || type === 'UTV') ? (b.utv_klubbar || new Set()) : b.klubbar;
+            valA = Array.from(arrA).join(', ');
+            valB = Array.from(arrB).join(', ');
+            if (col === 'motstandare') { valA = a.motstandare || ''; valB = b.motstandare || ''; }
+            return window.scorer_sortAsc ? valA.localeCompare(valB, 'sv') : valB.localeCompare(valA, 'sv');
+        } else if (col === 'sasonger') {
+            valA = a.sasonger.size; valB = b.sasonger.size;
+        } else if (col === 'matcher') {
+            valA = a.matcher.size; valB = b.matcher.size;
+        } else {
+            valA = a[col] || 0; valB = b[col] || 0;
+            if (valA === valB && col === 'mal') {
+                return a.namnVisning.replace(/<[^>]*>?/gm, '').localeCompare(b.namnVisning.replace(/<[^>]*>?/gm, ''), 'sv');
+            }
+        }
+        return window.scorer_sortAsc ? valA - valB : valB - valA;
+    });
+
+    const thead = document.getElementById('scorer-head');
+    const tbody = document.getElementById('scorer-body');
+    const summaryBox = document.getElementById('scorer-summary');
+    if (!thead || !tbody) return;
+
+    if (summaryBox) {
+        const isUtv = (type === 'utv' || type === 'UTV');
+
+        // Dynamisk summering: utvisningsmål om UTV är valt, annars totalmål
+        let totGoals = sortedStats.reduce((sum, s) => {
+            let addVal = isUtv ? (s.mal_i_utv_matcher || 0) : (s.mal || 0);
+            return sum + addVal;
+        }, 0);
+
+        // Ny summering av kolumnen "Röda Kort" utifrån aktiva filter
+        let totRedCards = isUtv
+            ? sortedStats.reduce((sum, s) => sum + (Number(s.utv) || 0), 0)
+            : 0;
+
+        let totPlayers = sortedStats.length;
+        let goalIconText = isUtv ? 'Mål (i samma match)' : 'Mål Totalt';
+
+        let redCardsHtml = isUtv ? `
+            <div class="hidden sm:block h-8 w-px bg-blue-200"></div>
+            <div class="flex items-center gap-2">
+                <span class="text-2xl font-black text-rose-600 drop-shadow-sm">🟥 ${totRedCards.toLocaleString('sv-SE')}</span>
+                <span class="text-rose-900/60 font-bold text-xs uppercase tracking-wider mt-1">Röda kort</span>
+            </div>` : '';
+
+        summaryBox.innerHTML = `
+            <div class="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
+                <div class="flex items-center gap-3">
+                    <span class="text-3xl font-black text-blue-700 drop-shadow-sm">⚽ ${totGoals.toLocaleString('sv-SE')}</span> 
+                    <span class="text-blue-900/60 font-bold text-sm uppercase tracking-wider mt-1">${goalIconText}</span>
+                </div>
+                ${redCardsHtml}
+            </div>
+            <div class="flex items-center gap-2 bg-white px-4 py-1.5 rounded-full shadow-sm border border-blue-100 mt-3 sm:mt-0">
+                <span class="text-lg font-black text-blue-900">${totPlayers.toLocaleString('sv-SE')}</span> 
+                <span class="text-slate-500 font-bold text-xs uppercase tracking-widest">Rader</span>
+            </div>`;
+        summaryBox.classList.remove('hidden');
+    }
+
+    const thClass = "px-4 py-3 cursor-pointer hover:bg-slate-700 select-none transition-colors border-l border-slate-700";
+    const getIcon = (col) => {
+        if (window.scorer_sortCol === col) return window.scorer_sortAsc ? ' <span class="text-blue-400">🔼</span>' : ' <span class="text-blue-400">🔽</span>';
+        return ' <span class="text-slate-600 opacity-50">↕</span>';
+    };
+
+    // ==========================================
+    // BYGG TABELLHUVUD (Skräddarsytt för UTV)
+    // ==========================================
+    if (type === 'utv' || type === 'UTV') {
+        if (mode === 'total') {
+            thead.innerHTML = `
+                <tr>
+                    <th class="px-4 py-3 w-12 text-center">#</th>
+                    <th class="${thClass} border-l-0" onclick="doSortScorers('namnVisning')">Spelare${getIcon('namnVisning')}</th>
+                    <th class="${thClass} text-emerald-300 font-bold" onclick="doSortScorers('klubbar')">Klubb(ar)${getIcon('klubbar')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('sasonger')">Säsonger${getIcon('sasonger')}</th>
+                    <th class="${thClass} text-center text-rose-300 font-bold" onclick="doSortScorers('utv')">Röda Kort${getIcon('utv')}</th>
+                    <th class="${thClass} text-center" title="Mål gjorda av spelaren i de matcher hen blivit utvisad i" onclick="doSortScorers('mal_i_utv_matcher')">Mål (I samma match)${getIcon('mal_i_utv_matcher')}</th>
+                    <th class="${thClass} text-center" title="Totalt antal mål i hela databasen" onclick="doSortScorers('mal')">Mål (Totalt karriär)${getIcon('mal')}</th>
+                </tr>
+            `;
+        } else {
+            thead.innerHTML = `
+                <tr>
+                    <th class="px-4 py-3 w-12 text-center">#</th>
+                    <th class="${thClass} border-l-0" onclick="doSortScorers('namnVisning')">Spelare${getIcon('namnVisning')}</th>
+                    <th class="${thClass}" onclick="doSortScorers('klubbar')">Klubb(ar)${getIcon('klubbar')}</th>
+                    <th class="${thClass} text-rose-300 font-bold" onclick="doSortScorers('motstandare')">Motståndare${getIcon('motstandare')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('sasonger')">Säsonger (Mot lag)${getIcon('sasonger')}</th>
+                    <th class="${thClass} text-center text-rose-300 font-bold" onclick="doSortScorers('utv')">Röda Kort (Mot lag)${getIcon('utv')}</th>
+                    <th class="${thClass} text-center" title="Mål gjorda av spelaren i de matcher hen blivit utvisad i mot detta lag" onclick="doSortScorers('mal_i_utv_matcher')">Mål (I samma match)${getIcon('mal_i_utv_matcher')}</th>
+                    <th class="${thClass} text-center" title="Totalt antal mål mot detta lag i urvalet" onclick="doSortScorers('mal')">Mål Totalt (Mot lag)${getIcon('mal')}</th>
+                </tr>
+            `;
+        }
+    } else if (mode === 'total') {
+        let clubHeader = type === 'OWN' ? 'Fick målet tillgodo' : 'Klubb(ar)';
+        // NYTT: Anpassade rubriker för Enmansarmén
+        let matchHeader = type === 'SOLE_SCORER' ? 'Enmans-Matcher' : 'Målmatcher';
+        let goalHeader = type === 'SOLE_SCORER' ? 'Mål i dessa' : 'Totalt Mål';
+
+        thead.innerHTML = `
+            <tr>
+                <th class="px-4 py-3 w-12 text-center">#</th>
+                <th class="${thClass} border-l-0" onclick="doSortScorers('namnVisning')">Spelare${getIcon('namnVisning')}</th>
+                <th class="${thClass} text-emerald-300 font-bold" onclick="doSortScorers('klubbar')">${clubHeader}${getIcon('klubbar')}</th>
+                <th class="${thClass} text-center" onclick="doSortScorers('sasonger')">Säsonger${getIcon('sasonger')}</th>
+                <th class="${thClass} text-center text-rose-300 font-bold" title="Antal matcher spelaren gjort mål i" onclick="doSortScorers('matcher')">${matchHeader}${getIcon('matcher')}</th>
+                <th class="${thClass} text-center" onclick="doSortScorers('mal')">${goalHeader}${getIcon('mal')}</th>
+                <th class="${thClass} text-center hidden md:table-cell" title="Matchavgörande mål" onclick="doSortScorers('gwg')">GWG${getIcon('gwg')}</th>
+                <th class="${thClass} text-center hidden sm:table-cell" onclick="doSortScorers('straffar')">Straffmål${getIcon('straffar')}</th>
+            </tr>
+        `;
+    } else {
+        if (type === 'OWN') {
+            thead.innerHTML = `
+                <tr>
+                    <th class="px-4 py-3 w-12 text-center">#</th>
+                    <th class="${thClass} text-rose-300 font-bold border-l-0" onclick="doSortScorers('namnVisning')">Spelare (Syndabock)${getIcon('namnVisning')}</th>
+                    <th class="${thClass} text-emerald-300 font-bold" onclick="doSortScorers('klubbar')">Fick målet tillgodo${getIcon('klubbar')}</th>
+                    <th class="${thClass}" onclick="doSortScorers('motstandare')">Drabbad Klubb${getIcon('motstandare')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('sasonger')">Säsonger (Självmål)${getIcon('sasonger')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('mal')">Antal Självmål${getIcon('mal')}</th>
+                </tr>
+            `;
+        } else {
+            thead.innerHTML = `
+                <tr>
+                    <th class="px-4 py-3 w-12 text-center">#</th>
+                    <th class="${thClass} border-l-0" onclick="doSortScorers('namnVisning')">Spelare${getIcon('namnVisning')}</th>
+                    <th class="${thClass}" onclick="doSortScorers('klubbar')">Klubb(ar)${getIcon('klubbar')}</th>
+                    <th class="${thClass} text-rose-300 font-bold" onclick="doSortScorers('motstandare')">Motståndare${getIcon('motstandare')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('sasonger')">Säsonger (Mot lag)${getIcon('sasonger')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('matcher')">Målmatcher (Mot lag)${getIcon('matcher')}</th>
+                    <th class="${thClass} text-center" onclick="doSortScorers('mal')">Mål Totalt (Mot lag)${getIcon('mal')}</th>
+                    <th class="${thClass} text-center hidden sm:table-cell" onclick="doSortScorers('straffar')">Straffmål${getIcon('straffar')}</th>
+                </tr>
+            `;
+        }
+    }
+
+    // ==========================================
+    // BYGG TABELLRADER
+    // ==========================================
+    let rowsHtml = '';
+    if (sortedStats.length === 0) {
+        let colSpan = (type === 'utv' || type === 'UTV') ? (mode === 'total' ? 7 : 8) : (mode === 'total' ? 8 : (type === 'OWN' ? 6 : 8));
+        rowsHtml = '<tr><td colspan="' + colSpan + '" class="px-4 py-8 text-center text-slate-500 font-medium">Inga matchade din sökning eller dina filter.</td></tr>';
+    } else {
+        sortedStats.forEach((s, index) => {
+            const rank = index + 1;
+            const isTop3 = rank <= 3 && searchRaw === '' && fas === 'ALL' && season === 'ALL' && type !== 'UTV' && type !== 'utv';
+            const rankStyle = isTop3 ? 'font-black text-amber-600' : 'font-bold text-slate-800';
+
+            let clubsArr = Array.from(s.klubbar);
+            let clubStr = clubsArr.length > 8 
+                ? clubsArr.slice(0, 8).join(', ') + ' <span class="text-[10px] text-slate-400 font-bold ml-1 tracking-wider">...(+' + (clubsArr.length - 8) + ')</span>' 
+                : clubsArr.join(', ');
+
+            let seasonArr = Array.from(s.sasonger).filter(Boolean).sort((a, b) => {
+                let numA = parseInt(a, 10);
+                let numB = parseInt(b, 10);
+                if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+                return String(a).localeCompare(String(b));
+            });
+            let sText = "-";
+            if (seasonArr.length > 0) {
+                let firstRaw = seasonArr[0];
+                let lastRaw = seasonArr[seasonArr.length - 1];
+                let displayMin = typeof getSeasonName === 'function' ? getSeasonName(firstRaw) : String(firstRaw);
+                let displayMax = typeof getSeasonName === 'function' ? getSeasonName(lastRaw) : String(lastRaw);
+                sText = displayMin === displayMax ? displayMin : displayMin + " - " + displayMax;
+            }
+            
+            let matchCount = s.matcher ? s.matcher.size : 0;
+            let extraIcon = (type === 'utv' || type === 'UTV') ? '' : (s.utv > 0 ? '<span class="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded shadow-sm ml-2" title="' + s.utv + ' st röda kort">' + s.utv + ' 🟥</span>' : '');
+            
+            // Säkerhets-tvätt för spelarnamn och ev. motståndarlag i Motståndarläget
+            let safeKey = String(s.baseNyckel).replace(/'/g, "\\'");
+            let safeOpp = (mode !== 'total' && s.motstandare) ? String(s.motstandare).replace(/'/g, "\\'") : '';
+            let modalCall = safeOpp
+                ? 'openScorerModal(&quot;' + safeKey + '&quot;, &quot;' + safeOpp + '&quot;)'
+                : 'openScorerModal(&quot;' + safeKey + '&quot;)';
+            let clickTitle = safeOpp
+                ? 'Klicka för att se matchfakta mot ' + safeOpp + '.'
+                : 'Klicka för att se karriär och matchfakta.';
+
+            // Bygger säkra onClick-länkar med klassiskt plustecken
+            let clickableName = '<td class="px-4 py-3 ' + rankStyle + ' hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="' + clickTitle + '" onclick="' + modalCall + '">' + s.namnVisning + extraIcon + '</td>';
+            let clickableNameOwn = '<td class="px-4 py-3 font-semibold text-rose-700 hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="' + clickTitle + '" onclick="' + modalCall + '">' + s.namnVisning + extraIcon + '</td>';
+            let clickableNameNormal = '<td class="px-4 py-3 font-semibold text-slate-800 hover:text-blue-600 hover:underline cursor-pointer transition-colors" title="' + clickTitle + '" onclick="' + modalCall + '">' + s.namnVisning + extraIcon + '</td>';
+
+            if (type === 'utv' || type === 'UTV') {
+                if (mode === 'total') {
+                    rowsHtml += '<tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors">';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-slate-400">' + rank + '</td>';
+                    rowsHtml += clickableName;
+                    rowsHtml += '<td class="px-4 py-3 text-xs font-medium text-slate-500 min-w-[120px] max-w-[250px] whitespace-normal break-words">' + clubStr + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-xs text-slate-500">' + sText + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-lg font-bold text-rose-900 bg-rose-50/30">' + s.utv + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-amber-700">' + (s.mal_i_utv_matcher > 0 ? s.mal_i_utv_matcher : '-') + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-medium text-slate-500">' + (s.mal > 0 ? s.mal : '-') + '</td>';
+                    rowsHtml += '</tr>';
+                } else {
+                    rowsHtml += '<tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors">';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-slate-400">' + rank + '</td>';
+                    rowsHtml += clickableNameNormal;
+                    rowsHtml += '<td class="px-4 py-3 text-xs font-medium text-slate-500 min-w-[120px] max-w-[250px] whitespace-normal break-words">' + clubStr + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 font-bold text-slate-700">' + (s.motstandare || '-') + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-xs text-slate-500">' + sText + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-lg font-bold text-rose-900 bg-rose-50/30">' + s.utv + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-amber-700">' + (s.mal_i_utv_matcher > 0 ? s.mal_i_utv_matcher : '-') + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-medium text-slate-500">' + (s.mal > 0 ? s.mal : '-') + '</td>';
+                    rowsHtml += '</tr>';
+                }
+            } else if (mode === 'total') {
+                rowsHtml += '<tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors">';
+                rowsHtml += '<td class="px-4 py-3 text-center font-bold text-slate-400">' + rank + '</td>';
+                rowsHtml += clickableName;
+                rowsHtml += '<td class="px-4 py-3 text-xs font-medium text-slate-500 min-w-[120px] max-w-[250px] whitespace-normal break-words">' + clubStr + '</td>';
+                rowsHtml += '<td class="px-4 py-3 text-center text-xs text-slate-500">' + sText + '</td>';
+                rowsHtml += '<td class="px-4 py-3 text-center font-medium">' + matchCount + '</td>';
+                rowsHtml += '<td class="px-4 py-3 text-center text-lg font-bold text-blue-900 bg-blue-50/30">' + s.mal + '</td>';
+                rowsHtml += '<td class="px-4 py-3 text-center hidden md:table-cell font-medium text-amber-700">' + (s.gwg > 0 ? s.gwg : '-') + '</td>';
+                rowsHtml += '<td class="px-4 py-3 text-center hidden sm:table-cell text-slate-500">' + (s.straffar > 0 ? s.straffar : '-') + '</td>';
+                rowsHtml += '</tr>';
+            } else {
+                if (type === 'OWN') {
+                    rowsHtml += '<tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors">';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-slate-400">' + rank + '</td>';
+                    rowsHtml += clickableNameOwn;
+                    rowsHtml += '<td class="px-4 py-3 font-bold text-emerald-700">' + clubStr + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-xs font-bold text-slate-600">' + s.motstandare + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-xs text-slate-500">' + sText + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-lg font-bold text-rose-900 bg-rose-50/30">' + s.mal + '</td>';
+                    rowsHtml += '</tr>';
+                } else {
+                    rowsHtml += '<tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors">';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-bold text-slate-400">' + rank + '</td>';
+                    rowsHtml += clickableNameNormal;
+                    rowsHtml += '<td class="px-4 py-3 text-xs font-medium text-slate-500 min-w-[120px] max-w-[250px] whitespace-normal break-words">' + clubStr + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 font-bold text-slate-700">' + s.motstandare + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-xs text-slate-500">' + sText + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center font-medium">' + matchCount + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center text-lg font-bold text-blue-900 bg-blue-50/30">' + s.mal + '</td>';
+                    rowsHtml += '<td class="px-4 py-3 text-center hidden sm:table-cell text-slate-500">' + (s.straffar > 0 ? s.straffar : '-') + '</td>';
+                    rowsHtml += '</tr>';
+                }
+            }
+        });
+    } // <-- Denna stänger if/else satsen ovanför loopen
+
+    let finalTbody = document.getElementById('scorer-body'); 
+    if (finalTbody) {
+        finalTbody.innerHTML = rowsHtml;
+    }
+} // <-- Denna stänger HELA renderScorers-funktionen
+
+window.switchEventView = function(activeSelectElement, otherSelectId) {
+    // 1. Återställ den inaktiva rullistan
+    let otherSelect = document.getElementById(otherSelectId);
+    if (otherSelect) {
+        otherSelect.selectedIndex = 0; 
+    }
+    
+    // 2. Definiera våra färgklasser för Aktiva och Inaktiva tillstånd
+    const playerActive = ['bg-indigo-600', 'text-white', 'border-indigo-700', 'shadow-md'];
+    const playerInactive = ['bg-indigo-50', 'text-indigo-900', 'border-indigo-200', 'shadow-sm'];
+    
+    const teamActive = ['bg-emerald-600', 'text-white', 'border-emerald-700', 'shadow-md'];
+    const teamInactive = ['bg-emerald-50', 'text-emerald-900', 'border-emerald-200', 'shadow-sm'];
+
+    // 3. Styla om knapparna beroende på vilken som klickades!
+    if (activeSelectElement.id === 'player-records-select') {
+        // Spelare Aktiverad
+        activeSelectElement.classList.remove(...playerInactive);
+        activeSelectElement.classList.add(...playerActive);
+        // Lag Inaktiverad
+        if (otherSelect) {
+            otherSelect.classList.remove(...teamActive);
+            otherSelect.classList.add(...teamInactive);
+        }
+    } else {
+        // Lag Aktiverad
+        activeSelectElement.classList.remove(...teamInactive);
+        activeSelectElement.classList.add(...teamActive);
+        // Spelare Inaktiverad
+        if (otherSelect) {
+            otherSelect.classList.remove(...playerActive);
+            otherSelect.classList.add(...playerInactive);
+        }
+    }
+    
+    // 4. Skicka värdet till motorn och uppdatera sidan
+    window.current_event_view = activeSelectElement.value;
+    if (typeof window.renderEventRecords === 'function') {
+        window.renderEventRecords();
+    }
+}
+
+    // ==========================================
+        // 📝 GEMENSAM NAMN-NORMERARE (Används i hela dashboarden)
+        // ==========================================
+        // Allt på VÄNSTER sida är vad koden letar efter (måste vara små bokstäver).
+        // Allt på HÖGER sida är vad det räknas som!
+        const NORMERA_NAMN = {
+            "eric": "erik",
+            "erick": "erik",      // Även "erick" blir "erik"
+            "gustaf": "gustav",
+            "hasse": "hans",    // Slår ihop smeknamn med dopnamn
+            "carl": "karl",
+            "kalle": "karl",      // Flera olika pekar på samma namn
+            "kennert": "kenneth",
+            "kennet": "kenneth",
+            "kenth": "kent",
+            "christer": "krister",
+            "chris": "krister",
+            "christian": "kristian",
+            "christopher": "kristoffer",
+            "christoffer": "kristoffer", "kristofer": "kristoffer",
+            "curt": "kurt", "curth": "kurt",
+            "carl-erik": "karl-erik", "carl-eric": "karl-erik", "karl erik": "karl-erik",
+            "pär-olof": "per-olof", "per-olov": "per-olof", "per olof": "per-olof",
+            "fritjof": "fritiof",
+            "frithiof": "fritiof",
+            "thor": "tor",
+            "thore": "tore",
+            "thure": "ture",
+            "thorsten": "torsten",
+            "stephan": "stefan",
+            "mathias": "mattias",
+            "matthias": "mattias",
+            "matias": "mattias",
+            "matts": "mats",
+            "marcus": "markus",
+            "michael": "mikael",
+            "johnny": "jonny",
+            "johny": "jonny",
+            "joonas": "jonas",
+            "patric": "patrik",
+            "patrick": "patrik",
+            "niclas": "niklas",
+            "nicklas": "niklas", "nichlas": "niklas",
+            "jacob": "jakob",
+            "victor": "viktor",
+            "lucas": "lukas",
+            "philip": "filip",
+            "werner": "verner",
+            "villiam": "william",
+            "viljam": "william",
+            "vilhelm": "wilhelm",
+            "danijel": "daniel",
+            "joachim": "joakim",
+            "isac": "isak",
+            "isaac": "isak",
+            "ejnar": "einar",
+            "pär": "per",
+            "pehr": "per",
+            "lasse": "lars",
+            "claes": "klas", "clas": "klas", "klaes": "klas",
+            "ingmar": "ingemar",
+            "ronnie": "ronny",
+            "tonny": "tony",
+            "tommie": "tommy",
+            "thommy": "tommy",
+            "thom": "tom",
+            "thomas": "tomas"
+            // Fyll på nya namn här – de slår igenom i alla vyer direkt!
+        };
+
+        // Tvättmaskinen!
+        function getNormalizedFirstName(rawName) {
+            if (!rawName) return "Okänd";
+            let cleanName = String(rawName).trim().toLowerCase();
+            if (NORMERA_NAMN[cleanName]) {
+                cleanName = NORMERA_NAMN[cleanName]; // Översätt!
+            }
+            // Ge tillbaka namnet med stor bokstav i början samt efter bindestreck/mellanslag
+            return cleanName
+                .split('-')
+                .map(part => part.split(' ').map(w => w ? w.charAt(0).toUpperCase() + w.slice(1) : '').join(' '))
+                .join('-');
+        }
+        // ==========================================
+        // 🏷️ GEMENSAM EFTERNAMNS-NORMERARE
+        // ==========================================
+            const NORMERA_EFTERNAMN = {
+                "carlsson": "karlsson", "carlson": "karlsson", "karlson": "karlsson",
+                "ohlsson": "olsson", "ohlson": "olsson", "olson": "olsson",
+                "ericsson": "eriksson", "ericson": "eriksson", "erikson": "eriksson", "erickson": "eriksson", "erixon": "eriksson",
+                "gustafsson": "gustavsson", "gustafson": "gustavsson", "gustavson": "gustavsson",
+                "petersson": "pettersson", "peterson": "pettersson", "petterson": "pettersson",
+                "pehrsson": "persson", "pehrson": "persson", "person": "persson",
+                "anderson": "andersson",
+                "johanson": "johansson",
+                "larson": "larsson",
+                "nilson": "nilsson",
+                "svenson": "svensson", "swenson": "svensson", "swensson": "svensson",
+                "hanson": "hansson", "hanzon": "hansson",
+                "jonson": "jonsson", "johnson": "jonsson", "johnsson": "jonsson",
+                "bengtson": "bengtsson",
+                "lindal": "lindahl",
+                "lindkvist": "lindqvist", "lindquist": "lindqvist",
+                "bergkvist": "bergqvist", "bergquist": "bergqvist", "bergquisth": "bergqvist",
+                "blomkvist": "blomqvist", "blomquist": "blomqvist",
+                "holmkvist": "holmqvist", "holmquist": "holmqvist",
+                "rydkvist": "rydqvist", "rydquist": "rydqvist",
+                "grankvist": "granqvist", "granquist": "granqvist",
+                "löfkvist": "löfqvist", "löfquist": "löfqvist", "lövkvist": "löfqvist", "lövquist": "löfqvist",
+                "lööf": "lööv", "löf": "lööv", "lööw": "lööv", "lööf": "lööv",
+                "quist": "kvist", "qvist": "kvist", "quisth": "kvist",
+                "green": "gren",
+                "lövgren": "löfgren"
+                // Fyll på med fler varianter här nedåt vid behov!
+            };
+    
+            function getNormalizedSurname(rawSurname) {
+                if (!rawSurname) return "";
+                let cleanName = String(rawSurname).trim().toLowerCase();
+                if (NORMERA_EFTERNAMN[cleanName]) {
+                    cleanName = NORMERA_EFTERNAMN[cleanName];
+                }
+                return cleanName
+                    .split('-')
+                    .map(part => part.split(' ').map(w => w ? w.charAt(0).toUpperCase() + w.slice(1) : '').join(' '))
+                    .join('-');
+            }
+        // ==========================================
+
+window.renderEventRecords = function() {
+    if (typeof MATCH_DATA === 'undefined') return;
+    
+    let view = window.current_event_view || 'most_goals';
+    let loc = window.current_event_location || 'all'; 
+
+    // ==========================================
+    // 🧹 MASTER UI-RESET (Optimerad för Superettan)
+    // ==========================================
+    // NYTT: Dörrvakt för Skytteligans filter!
+    let tsFilters = document.getElementById('topscorer-filters');
+    if (tsFilters && view !== 'event_skytteligan') {
+        tsFilters.classList.add('hidden');
+    }
+    let pbToggle = document.getElementById('toggle-unique-streaks-label');
+    let singleSwingToggle = document.getElementById('toggle-single-swings-label');
+    let decadeFilter = document.getElementById('event-decade-filter');
+    let demografiToggle = document.getElementById('demografi-time-toggle');
+    let seasonFilterEl = document.getElementById('event-season-filter'); // <--- LÄGG TILL DENNA!
+    let locFilter = document.getElementById('event-location-filter');
+
+    // 1. Nollställ: Göm alla specialknappar som standard
+    if (pbToggle) pbToggle.classList.add('hidden');
+    if (singleSwingToggle) singleSwingToggle.classList.add('hidden');
+    if (decadeFilter) {
+        decadeFilter.disabled = false;
+        decadeFilter.classList.remove('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+        if (decadeFilter.options.length > 0 && decadeFilter.dataset.origText) {
+            decadeFilter.options[0].textContent = decadeFilter.dataset.origText;
+        }
+    }
+    if (demografiToggle) demografiToggle.classList.add('hidden');
+    if (seasonFilterEl) seasonFilterEl.classList.add('hidden'); // <--- LÄGG TILL DENNA!
+
+    // 2. Analysera aktuell vy (NU INKLUSIVE CAREER_WINDOW)
+    const isDemografiView = ['name_evolution', 'surname_evolution', 'rae_analysis', 'career_window', 'demografi_age_trends', 'demografi_loyalty', 'demografi_wave', 'demografi_mentor', 'demografi_wonders', 'events_buddy'].includes(view);
+        // I Superettan har vi inte Nemesis, så listan på vyer utan hemma/borta är enbart demografi
+    const viewsWithoutLocation = ['name_evolution', 'surname_evolution', 'rae_analysis', 'career_window', 'demografi_age_trends', 'demografi_loyalty', 'demografi_wave', 'demografi_mentor', 'demografi_wonders', 'calendar_stats', 'referee_penalties', 'referee_redcards', 'same_day_curiosa', 'on_this_day', 'first_last_goals', 'same_minute_goals', 'last_round_specials'];
+
+    // 3. Styr Hemma/Borta stenhårt
+    if (locFilter) {
+        if (viewsWithoutLocation.includes(view)) {
+            locFilter.style.display = 'none'; 
+        } else {
+            locFilter.style.display = 'inline-block'; 
+        }
+    }
+    
+    // 4. KORRIGERAT: Tänd funktioner ENBART för de specifika vyer som kräver dem!
+    
+    // Switchen (När matchen spelades / När spelaren föddes)
+    // Tänds ENDAST för dessa tre vyer:
+    if (demografiToggle) {
+        if (['name_evolution', 'surname_evolution', 'rae_analysis', 'demografi_age_trends'].includes(view)) {
+            demografiToggle.classList.remove('hidden');
+        } else {
+            demografiToggle.classList.add('hidden');
+        }
+    }
+    
+    // Decennium-väljaren (Dropdown)
+    // Tänds ENDAST för dessa vyer – nollställs automatiskt för övriga (t.ex. career_window)
+    const viewsWithDecade = [
+        'name_evolution', 'surname_evolution', 'rae_analysis', 'youngest', 'oldest', 'debut_age',
+        'calendar_stats', 'team_special_goals', 'team_redcards', 'referee_penalties',
+        'gk_penalties', 'referee_redcards'
+    ];
+
+    if (decadeFilter) {
+        if (viewsWithDecade.includes(view)) {
+            decadeFilter.classList.remove('hidden');
+            decadeFilter.style.display = '';
+        } else {
+            decadeFilter.classList.add('hidden');
+            decadeFilter.style.display = 'none';
+            // Nollställ valt decennium så inget gammalt filter läcker in i t.ex. Karriärfönster
+            if (decadeFilter.options.length > 0) {
+                decadeFilter.value = decadeFilter.options[0].value;
             }
         }
     }
-    // ----------------------------------------------------------------
+    // ==========================================
 
-    let teams = {};
+    // Säsongs-väljaren (Dropdown) – tänds för Lagnivå och Domare
+    if (seasonFilterEl && ['team_special_goals', 'team_redcards', 'referee_penalties', 'referee_redcards'].includes(view)) {
+        // Kopiera riktiga säsonger från #table-season (hoppa över "Välj säsong" / tomma val)
+        if (seasonFilterEl.options.length <= 1) {
+            const masterSeasonEl = document.getElementById('table-season');
+            if (masterSeasonEl && masterSeasonEl.options.length > 0) {
+                Array.from(masterSeasonEl.options).forEach(srcOpt => {
+                    const val = String(srcOpt.value || '').trim();
+                    const txt = String(srcOpt.textContent || '').trim().toLowerCase();
+                    if (!val || txt.includes('välj säsong') || val.toLowerCase() === 'all') return;
+
+                    const opt = document.createElement('option');
+                    opt.value = srcOpt.value;
+                    opt.textContent = srcOpt.textContent;
+                    seasonFilterEl.appendChild(opt);
+                });
+            }
+        }
+        seasonFilterEl.classList.remove('hidden');
+
+        // Lås decennium-rullistan om en specifik säsong är vald
+        const selSeasonVal = String(seasonFilterEl.value || '').trim().toLowerCase();
+        const isSpecificSeason = selSeasonVal !== '' && selSeasonVal !== 'all' && selSeasonVal !== 'alla';
+
+        if (decadeFilter && isSpecificSeason) {
+            if (decadeFilter.options.length > 0) {
+                if (!decadeFilter.dataset.origText) {
+                    decadeFilter.dataset.origText = decadeFilter.options[0].textContent;
+                }
+                decadeFilter.value = decadeFilter.options[0].value;
+                decadeFilter.options[0].textContent = "🔒 Årtionde låst";
+            }
+            decadeFilter.disabled = true;
+            decadeFilter.classList.add('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+        }
+    }
+    const sameDaySubEl = document.getElementById('same-day-subview');
+    if (sameDaySubEl) {
+        if (view === 'same_day_curiosa') {
+            sameDaySubEl.classList.remove('hidden');
+            sameDaySubEl.style.display = '';
+        } else {
+            sameDaySubEl.classList.add('hidden');
+            sameDaySubEl.style.display = 'none';
+        }
+    }
+    const otdMonthEl = document.getElementById('otd-month-filter');
+        if (otdMonthEl) {
+            if (view === 'on_this_day') {
+                otdMonthEl.classList.remove('hidden');
+                otdMonthEl.style.display = '';
+            } else {
+                otdMonthEl.classList.add('hidden');
+                otdMonthEl.style.display = 'none';
+            }
+        }
+    const flSubEl = document.getElementById('first-last-subview');
+    if (flSubEl) {
+        if (view === 'first_last_goals') {
+            flSubEl.classList.remove('hidden');
+            flSubEl.style.display = '';
+        } else {
+            flSubEl.classList.add('hidden');
+            flSubEl.style.display = 'none';
+        }
+    }    
+
+    // --- Hantera synligheten av switchen GLOBALT för hela container 6! ---
+    let streakSwitch = document.getElementById('toggle-unique-streaks-label');
+    if (streakSwitch) {
+        if (['team_no_concede', 'team_no_score', 'gk_no_concede'].includes(view)) {
+            streakSwitch.classList.remove('hidden');
+            streakSwitch.classList.add('flex');
+        } else {
+            streakSwitch.classList.add('hidden');
+            streakSwitch.classList.remove('flex');
+        }
+    }
+    // ----------------------------------------------------------------------
+
+    let comebackContainer = document.getElementById('comeback-switches-container');
+    let explosionContainer = document.getElementById('explosion-switches-container');
+    
+    if (comebackContainer) {
+        if (view === 'max_comebacks') { comebackContainer.classList.remove('hidden'); comebackContainer.classList.add('flex'); }
+        else { comebackContainer.classList.add('hidden'); comebackContainer.classList.remove('flex'); }
+    }
+    if (explosionContainer) {
+        if (view === 'goal_explosions') { explosionContainer.classList.remove('hidden'); explosionContainer.classList.add('flex'); }
+        else { explosionContainer.classList.add('hidden'); explosionContainer.classList.remove('flex'); }
+    }
+
+    // ==========================================
+    // NYTT: Göm Tabell / Visa Målklockan ELLER Ålderstrender
+    // ==========================================
+    const clockContainer = document.getElementById('goal-clock-container');
+    const ageContainer = document.getElementById('age-trends-container'); // Hämta ålders-containern
+    const tableContainer = document.getElementById('event-record-table-wrapper');
+    
+    // ==========================================
+    // SLÄGGMETODEN: Tvinga växlingen med inline-CSS
+    // ==========================================
+    
+    // 1. OM ANVÄNDAREN VALT MÅLKLOCKAN
+    if (view === 'goal_clock') {
+        if (clockContainer) { clockContainer.classList.remove('hidden'); clockContainer.style.display = 'block'; }
+        if (ageContainer) { ageContainer.classList.add('hidden'); ageContainer.style.display = 'none'; }
+        if (tableContainer) { tableContainer.classList.add('hidden'); tableContainer.style.display = 'none'; }
+        
+        if (typeof window.renderGoalClockChart === 'function') window.renderGoalClockChart();
+        return; // <--- LIVSVIKTIGT
+    } 
+    // 2. OM ANVÄNDAREN VALT ÅLDERSTRENDER
+    else if (view === 'age_trends') {
+        if (clockContainer) { clockContainer.classList.add('hidden'); clockContainer.style.display = 'none'; }
+        if (ageContainer) { ageContainer.classList.remove('hidden'); ageContainer.style.display = 'block'; }
+        if (tableContainer) { tableContainer.classList.add('hidden'); tableContainer.style.display = 'none'; }
+        
+        if (typeof window.renderAgeTrendsChart === 'function') window.renderAgeTrendsChart();
+        return; // <--- LIVSVIKTIGT
+    } 
+    // 3. OM ANVÄNDAREN VALT NÅGOT AV DE VANLIGA REKORDEN (Visar tabellen)
+    else {
+        if (clockContainer) { clockContainer.classList.add('hidden'); clockContainer.style.display = 'none'; }
+        if (ageContainer) { ageContainer.classList.add('hidden'); ageContainer.style.display = 'none'; }
+        if (tableContainer) { tableContainer.classList.remove('hidden'); tableContainer.style.display = 'block'; }
+    }
+
+    const advancedViews = [
+        'hattricks', 'most_goals_match', 'fastest_goals', 'streaks', 'longest_period', 
+        'youngest_scorers', 'oldest_scorers', 'oldest_first_goal', 
+        'youngest_red_cards', 'oldest_red_cards',
+        'team_no_concede', 'team_no_score', 'gk_no_concede',
+        'fastest_hattricks', 'consecutive_seasons', 'unique_opponents', 'two_clubs_one_season', 'total_seasons' // NYA
+    ];
+
+    // ==========================================
+    // 1. KRONOLOGI FRÅN PYTHON (Hattricks, Sviter, Tid)
+    // ==========================================
+    if (advancedViews.includes(view)) {
+        if (typeof KRONOLOGI_DATA === 'undefined') {
+            document.getElementById('event-record-tbody').innerHTML = `<tr><td colspan="6" class="px-4 py-8 text-center font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded">⚠️ KRONOLOGI_DATA saknas!</td></tr>`;
+            return;
+        }
+
+        // Hämta datan för den valda kontexten (all, home eller away)
+        let dataArray = KRONOLOGI_DATA[loc] ? KRONOLOGI_DATA[loc][view] : [];
+        if (!dataArray || dataArray.length === 0) {
+            document.getElementById('event-record-tbody').innerHTML = `<tr><td colspan="6" class="px-4 py-8 text-center font-bold text-slate-500 bg-slate-50">ℹ️ Ingen data kunde hittas för denna vy med nuvarande filter.</td></tr>`;
+            return;
+        }
+
+        let theadHtml = "", tbodyHtml = "";
+        
+        // --- 0. MINUTSVITER (MED EXAKTA DATUM & KLUBB!) ---
+        if (['team_no_concede', 'team_no_score', 'gk_no_concede'].includes(view)) {
+            let isGk = view === 'gk_no_concede';
+            let label = isGk ? 'MÅLVAKT' : 'KLUBB';
+            let colorCls = view === 'team_no_score' ? 'text-rose-600' : 'text-emerald-600';
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">${label}</th><th class="px-4 py-3 text-center">AKTIVA ÅR</th><th class="px-4 py-3 text-center text-slate-400">MATCHER I SVIT</th><th class="px-4 py-3 text-right ${colorCls}">MINUTER</th></tr>`;
+            
+            // ==========================================
+            // NYTT: FILTRERA BORT DUBBLETTER OM SWITCHEN ÄR PÅ!
+            // ==========================================
+            let onlyUnique = document.getElementById('toggle-unique-streaks')?.checked || false;
+            let listToRender = dataArray;
+            
+            if (onlyUnique) {
+                let seenEntities = new Set();
+                listToRender = dataArray.filter(item => {
+                    let entityName = String(item.namn).trim().toLowerCase();
+                    if (seenEntities.has(entityName)) {
+                        return false; // Denna klubb/målvakt har vi redan visat (och eftersom listan är sorterad har vi redan visat deras bästa)
+                    }
+                    seenEntities.add(entityName);
+                    return true;
+                });
+            }
+            // ==========================================
+            
+            // Loopa igenom den nya tvättade listan istället för originalet
+            tbodyHtml = listToRender.map((item, index) => {
+                let nameHtml = isGk ? String(item.namn_visning || item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim() : item.namn;
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                
+                // NYTT: Alla listor (både lag och målvakter) är nu klickbara och öppnar Streak-modalen!
+                let subtitle = isGk ? `Längsta svit: ${item.antal} matcher i rad utan insläppt mål` : (view === 'team_no_score' ? `Längsta svit: ${item.antal} matcher i rad utan gjort mål` : `Längsta svit: ${item.antal} matcher i rad utan insläppt mål`);
+                let clickEvt = `onclick="window.openStreakModal('${safeName}', '${subtitle}', '${item.match_ids}')"`;
+                
+                return `<tr ${clickEvt} class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att se matcherna i sviten">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-blue-600 pt-4">
+                        ${nameHtml}
+                    </td>
+                    <td class="px-4 py-3 text-center align-middle">
+                        <div class="text-sm font-medium text-slate-700 whitespace-nowrap">${item.ar || '-'}</div>
+                    </td>
+                    <td class="px-4 py-3 text-center align-middle">
+                        <div class="text-xs text-slate-700 font-bold">${item.antal} matcher i svit</div>
+                        <div class="text-[10px] text-slate-400 font-semibold mt-1">(${item.nollade} st helt utan mål)</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black ${colorCls} text-lg align-middle">${item.minuter} min</td>
+                </tr>`;
+            }).join('');
+        }
+        
+        // --- 1. ÅLDERSREKORD & UTVISNINGAR (Ligger oförändrad från förut) ---
+        if (['youngest_scorers', 'oldest_scorers', 'oldest_first_goal', 'youngest_red_cards', 'oldest_red_cards'].includes(view)) {
+            let label = view.includes('red_cards') ? 'UTVISAD SPELARE' : 'MÅLSKYTT';
+            let colorCls = view.includes('youngest') ? 'text-emerald-700' : 'text-purple-700';
+
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">${label}</th><th class="px-4 py-3">MATCHFAKTA</th><th class="px-4 py-3 text-right">ÅLDER</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                // NYTT: Hämta och säkra Match-ID från Python för att öppna rätt modal
+                let safeMatchId = String(item.match_id).replace(/'/g, "\\'");
+                
+                // Visa spelarens aktiva år under namnet (istället för bara klubben igen)
+                let subLabel = item.aktiv ? `<div class="text-[11px] font-semibold text-slate-500 mt-1 uppercase tracking-wide">AKTIV: ${item.aktiv}</div>` : `<div class="text-[11px] font-semibold text-slate-500 mt-1 uppercase tracking-wide">${item.klubb}</div>`;
+
+                // FIX: Ändrat onclick till att öppna Matchdetaljer och ändrat 'title' (tooltip)
+                return `<tr onclick="window.openMatchDetailsModal('${safeMatchId}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att inspektera rekordmatchen">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-top pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</div>
+                        ${subLabel}
+                    </td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-medium text-slate-700">${item.matchfakta}</div>
+                        <div class="text-xs text-slate-500 mt-1">${item.datum}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right align-top">
+                        <div class="font-black ${colorCls} text-sm">${item.alder_str}</div>
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 2. SNABBASTE MÅLEN (Med Matchfakta) ---
+        else if (view === 'fastest_goals') {
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">MÅLSKYTT</th><th class="px-4 py-3">MATCHFAKTA</th><th class="px-4 py-3 text-right text-blue-600">MINUT</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeMatchId = String(item.match_id).replace(/'/g, "\\'");
+                let extraNot = item.not ? ` <span class="text-[10px] text-slate-400 ml-1">(${item.not})</span>` : "";
+                
+                return `<tr onclick="window.openMatchDetailsModal('${safeMatchId}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att inspektera matchen">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-top pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}${extraNot}</div>
+                    </td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-medium text-slate-700">${item.matchfakta}</div>
+                        <div class="text-xs text-slate-500 mt-1">${item.datum}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black text-blue-600 text-lg align-top">${item.display_minut}'</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 3. LÄNGST TID MELLAN FÖRSTA OCH SISTA MÅL ---
+        else if (view === 'longest_period') {
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">SPELARE</th><th class="px-4 py-3 text-center">FÖRSTA / SISTA MÅL</th><th class="px-4 py-3 text-right text-indigo-600">TIDSPERIOD</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                return `<tr onclick="window.openScorerModal('${safeName}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-top pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-top"><div class="font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</div></td>
+                    <td class="px-4 py-3 text-center align-top">
+                        <div class="text-sm font-medium text-slate-600">${item.start} <span class="text-slate-400 mx-1">→</span> ${item.slut}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right align-top">
+                        <div class="font-black text-indigo-600 text-sm">${item.tid}</div>
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 4. NYTT TILLÄGG: MÅL I FLEST MATCHER I SVIT ---
+        else if (view === 'streaks') {
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">SPELARE</th><th class="px-4 py-3">KLUBB</th><th class="px-4 py-3 text-center">TIDSPERIOD</th><th class="px-4 py-3 text-center text-rose-500" title="Totalt antal mål gjorda under denna svit">MÅL I SVITEN</th><th class="px-4 py-3 text-right text-orange-600">SVIT (MATCHER)</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                return `<tr onclick="window.openScorerModal('${safeName}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</td>
+                    <td class="px-4 py-3 text-xs font-semibold text-slate-500 align-middle pt-4">${item.klubb}</td>
+                    <td class="px-4 py-3 text-center align-middle pt-4">
+                        <div class="text-sm font-medium text-slate-600 whitespace-nowrap">${item.period || '-'}</div>
+                    </td>
+                    <td class="px-4 py-3 text-center font-black text-rose-500 text-lg align-middle pt-4">${item.totalt_mal}</td>
+                    <td class="px-4 py-3 text-right font-black text-orange-600 text-lg align-middle pt-4">${item.svit}</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 5. HATTRICKS & SVITER (Original) ---
+        else if (view === 'hattricks' || view === 'most_goals_match') {
+            let isMostGoals = view === 'most_goals_match';
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">SPELARE</th><th class="px-4 py-3">KLUBB</th>${isMostGoals ? '<th class="px-4 py-3 text-center">DATUM</th>' : ''}<th class="px-4 py-3 text-right text-rose-600">${isMostGoals ? 'MÅL I MATCHEN' : 'ANTAL HATTRICKS'}</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                let clickEvt = isMostGoals 
+                    ? `onclick="window.openMatchDetailsModal('${String(item.match_id).replace(/'/g, "\\'")}')" title="Klicka för att inspektera matchen"` 
+                    : `onclick="window.openScorerModal('${safeName}')" title="Klicka för att se spelarkarriär"`;
+                
+                let activeStr = !isMostGoals && item.aktiv ? `<div class="text-[11px] font-semibold text-slate-400 mt-0.5">${item.aktiv}</div>` : '';
+                
+                return `<tr ${clickEvt} class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-top pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</div>
+                        ${activeStr}
+                    </td>
+                    <td class="px-4 py-3 text-xs font-semibold text-slate-500 align-top pt-4">${item.klubb}</td>
+                    ${isMostGoals ? `<td class="px-4 py-3 text-center font-medium text-slate-500 align-top pt-4">${item.datum}</td>` : ''}
+                    <td class="px-4 py-3 text-right font-black text-rose-600 text-lg align-top">${isMostGoals ? item.antal_mal : item.antal + ' st'}</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 6. SNABBA HATTRICKS ---
+        else if (view === 'fastest_hattricks') {
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">SPELARE</th><th class="px-4 py-3">MATCHFAKTA</th><th class="px-4 py-3 text-center">MINUTSPANN</th><th class="px-4 py-3 text-right text-rose-600">TID (MIN)</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                // FIX: Öppnar Matchdetaljer istället för Spelarmodal!
+                let safeMatchId = String(item.match_id).replace(/'/g, "\\'");
+                
+                return `<tr onclick="window.openMatchDetailsModal('${safeMatchId}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att inspektera matchen">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-top pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-bold text-slate-800 group-hover:text-blue-600">${item.namn_visning || item.namn}</div>
+                        <div class="text-[11px] font-semibold text-slate-500 mt-1 uppercase tracking-wide">${item.klubb}</div>
+                    </td>
+                    <td class="px-4 py-3 align-top">
+                        <div class="font-medium text-slate-700">${item.matchfakta}</div>
+                        <div class="text-xs text-slate-500 mt-1">${item.datum}</div>
+                    </td>
+                    <td class="px-4 py-3 text-center align-top pt-4">
+                        <div class="text-sm font-medium text-slate-600 whitespace-nowrap">${item.minut_spann}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black text-rose-600 text-lg align-top">${item.tid_diff}'</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 7. LOJALITETEN (Säsonger i rad) ---
+        else if (view === 'consecutive_seasons') {
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">SPELARE</th><th class="px-4 py-3">KLUBB(AR)</th><th class="px-4 py-3 text-center">TIDSPERIOD</th><th class="px-4 py-3 text-right text-emerald-600">SÄSONGER I RAD</th></tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                return `<tr onclick="window.openScorerSeasonModal('${safeName}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn_visning || item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</td>
+                    <td class="px-4 py-3 text-xs font-semibold text-slate-500 align-middle pt-4">${item.klubb}</td>
+                    <td class="px-4 py-3 text-center align-middle pt-4">
+                        <div class="text-sm font-medium text-slate-600 whitespace-nowrap">${item.period}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black text-emerald-600 text-lg align-middle pt-4">${item.svit_ar}</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 7B. MARATONMANNEN (Flest säsonger totalt) ---
+        else if (view === 'total_seasons') {
+            theadHtml = `<tr>
+                <th class="px-4 py-3 w-12 text-center">#</th>
+                <th class="px-4 py-3">SPELARE</th>
+                <th class="px-4 py-3">KLUBB(AR)</th>
+                <th class="px-4 py-3 text-center">AKTIV PERIOD</th>
+                <th class="px-4 py-3 text-right text-blue-600">SÄSONGER MED MÅL</th>
+            </tr>`;
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                return `<tr onclick="window.openScorerSeasonModal('${safeName}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn_visning || item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</td>
+                    <td class="px-4 py-3 text-xs font-semibold text-slate-500 align-middle pt-4">${item.klubb}</td>
+                    <td class="px-4 py-3 text-center align-middle pt-4">
+                        <div class="text-sm font-medium text-slate-600 whitespace-nowrap">${item.period}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black text-blue-600 text-lg align-middle pt-4">${item.total_seasons}</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 8. MOTSTÅNDARSKRÄCKEN (Unika klubbar) ---
+        else if (view === 'unique_opponents') {
+            theadHtml = `<tr>
+                <th class="px-4 py-3 w-12 text-center">#</th>
+                <th class="px-4 py-3">SPELARE</th>
+                <th class="px-4 py-3">KLUBB(AR)</th>
+                <th class="px-4 py-3 text-center">AKTIV</th>
+                <th class="px-4 py-3 text-right text-rose-700">SÄNKTA MOTSTÅNDARE</th>
+            </tr>`;
+
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn || "").replace(/'/g, "\\'");
+                let cleanDisplayName = String(item.namn_visning || item.namn || "").replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+
+                return `<tr onclick="window.openOpponentTerrorModal('${safeName}')" class="border-b border-slate-100 hover:bg-rose-50/50 cursor-pointer group transition-colors" title="Klicka för att se alla drabbade klubbar">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-rose-700 pt-4">${cleanDisplayName}</td>
+                    <td class="px-4 py-3 text-xs font-semibold text-slate-500 align-middle pt-4 whitespace-normal min-w-[150px]">${item.klubb || '-'}</td>
+                    <td class="px-4 py-3 text-center align-middle pt-4">
+                        <div class="text-sm font-medium text-slate-600 whitespace-nowrap">${item.aktiv || '-'}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right font-black text-rose-700 text-lg align-middle pt-4">${item.antal_motstandare} st</td>
+                </tr>`;
+            }).join('');
+        }
+        // --- 9. TVÅ KLUBBAR SAMMA SÄSONG ---
+        else if (view === 'two_clubs_one_season') {
+            // NYTT: Bytte ut 'title' mot en permanent, snygg sub-label (text-[10px]) direkt i rubriken
+            theadHtml = `<tr>
+                <th class="px-4 py-3 w-12 text-center">#</th>
+                <th class="px-4 py-3">SPELARE</th>
+                <th class="px-4 py-3 text-center">SÄSONG</th>
+                <th class="px-4 py-3 text-right">
+                    <div class="text-indigo-500">KLUBBAR OCH MÅLSKÖRD</div>
+                    <!-- ÄNDRING HÄR: Ändrad från text-slate-400 till text-indigo-200 för bättre kontrast mot mörk bakgrund -->
+                    <div class="text-[10px] text-indigo-200 font-normal mt-0.5 normal-case tracking-wide">⚔️ = Gjorde mål mot det andra laget</div>
+                </th>
+            </tr>`;
+            
+            tbodyHtml = dataArray.map((item, index) => {
+                let safeName = String(item.namn).replace(/'/g, "\\'");
+                return `<tr onclick="window.openScorerModal('${safeName}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle pt-4">${index + 1}</td>
+                    <td class="px-4 py-3 align-middle font-bold text-slate-800 group-hover:text-blue-600">${String(item.namn_visning || item.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim()}</td>
+                    <td class="px-4 py-3 text-center align-middle font-black text-slate-600 text-lg">${item.sasong}</td>
+                    <td class="px-4 py-3 text-right font-medium text-indigo-600 align-middle">${item.klubbar}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        document.getElementById('event-record-thead').innerHTML = theadHtml;
+        document.getElementById('event-record-tbody').innerHTML = tbodyHtml;
+        return; 
+    }
+
+    // 🌍 KULTUR & DEMOGRAFI-ZONEN
+    // ==========================================================
+    // ==========================================================
+    // 👤 DEMOGRAFI 1: Namnens Evolution (Socio-kulturell trend)
+    // ==========================================================
+            
+    if (['name_evolution', 'surname_evolution', 'rae_analysis', 'career_window', 'demografi_age_trends', 'demografi_loyalty', 'demografi_wave', 'demografi_mentor', 'demografi_wonders', 'events_buddy', 'event_skytteligan', 'calendar_stats', 'team_special_goals', 'team_redcards', 'referee_penalties', 'referee_redcards', 'same_day_curiosa', 'on_this_day', 'first_last_goals', 'same_minute_goals', 'last_round_specials', 'team_zero_stats', 'season_goal_avg'].includes(view)) {
+        
+        let headHTML = ""; 
+        let bodyHTML = ""; 
+
+        let selectedDecade = "all";
+        let decadeEl = document.getElementById('event-decade-filter');
+        if (decadeEl) selectedDecade = decadeEl.value;
+        
+        let timeMode = window.current_demografi_mode || 'match'; 
+        
+        if (typeof KRONOLOGI_DATA === 'undefined' || !KRONOLOGI_DATA.demografi) {
+            headHTML = `<tr><th class="px-4 py-3">Laddar...</th></tr>`;
+            bodyHTML = `<tr><td class="px-4 py-8 text-center text-slate-500 font-bold">Saknar demografidata.</td></tr>`;
+        } 
+        else {
+            let allaMal = KRONOLOGI_DATA.demografi.alla_mal;
+
+            // ----------------------------------------------------
+            // 👤 VY 1: Namnens Evolution
+            // ----------------------------------------------------
+            if (view === 'name_evolution') {
+                               
+                let nameCounts = {};
+
+                allaMal.forEach(mal => {
+                    // FILTER: Bort med självmål!
+                    if (mal.fornamn.toLowerCase().includes("självmål")) return;
+                    if (mal.namn && mal.namn.toLowerCase().includes("självmål")) return;
+
+                    let yearToCheck = (timeMode === 'birth') ? mal.f_ar : mal.match_ar;
+                    let keep = true;
+                    if (selectedDecade !== "all" && yearToCheck > 0) {
+                        let decStart = parseInt(selectedDecade);
+                        if (yearToCheck < decStart || yearToCheck >= decStart + 10) keep = false;
+                    } else if (selectedDecade !== "all" && yearToCheck === 0) keep = false;
+
+                    if (keep) {
+                        // NYTT: Här skickar vi förnamnet genom tvättmaskinen innan vi räknar det!
+                        let tvattatFornamn = getNormalizedFirstName(mal.fornamn);
+
+                        if (!nameCounts[tvattatFornamn]) nameCounts[tvattatFornamn] = { goals: 0, players: new Set() };
+                        nameCounts[tvattatFornamn].goals++;
+                        if (mal.namn) nameCounts[tvattatFornamn].players.add(mal.namn); 
+                    }
+                });
+
+                let nameList = Object.keys(nameCounts).map(n => ({ 
+                    namn: n, antal: nameCounts[n].goals, spelare: nameCounts[n].players.size 
+                }));
+                // Sorterar i första hand på antal mål, sedan antal spelare
+                nameList.sort((a, b) => b.spelare - a.spelare || b.antal - a.antal);
+
+                let decadeText = (selectedDecade === "all") ? "ALLA TIDER" : selectedDecade + "-TALET";
+                let modeText = (timeMode === 'birth') ? "FÖDDA PÅ" : "SPELADE PÅ";
+
+                headHTML = `<tr>
+                    <th class="px-4 py-3 w-16 text-center">#</th>
+                    <th class="px-4 py-3 text-left">FÖRNAMN</th>
+                    <th class="px-4 py-3 text-center text-indigo-600 font-black">ANTAL SPELARE</th>
+                    <th class="px-4 py-3 text-right text-rose-600 font-black">MÅL (${modeText} ${decadeText})</th>
+                </tr>`;
+
+                if (nameList.length === 0) {
+                    bodyHTML = `<tr><td colspan="4" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen namndata för denna epok.</td></tr>`;
+                } else {
+                    bodyHTML = nameList.slice(0, 50).map((n, i) => {
+                        return `<tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle">${i+1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 text-lg align-middle">${n.namn}</td>
+                            <td class="px-4 py-3 text-center font-bold text-indigo-600 text-lg align-middle">${n.spelare} st</td>
+                            <td class="px-4 py-3 text-right font-black text-rose-600 text-xl align-middle">${n.antal}</td>
+                        </tr>`;
+                    }).join('');
+                }
+            }
+            // ----------------------------------------------------
+            // 🏷️ VY 1B: Efternamnens Evolution
+            // ----------------------------------------------------
+            else if (view === 'surname_evolution') {
+
+                let surnameCounts = {};
+
+                allaMal.forEach(mal => {
+                    // FILTER: Bort med självmål!
+                    if (mal.fornamn && mal.fornamn.toLowerCase().includes("självmål")) return;
+                    if (mal.namn && mal.namn.toLowerCase().includes("självmål")) return;
+
+                    let yearToCheck = (timeMode === 'birth') ? mal.f_ar : mal.match_ar;
+                    let keep = true;
+                    if (selectedDecade !== "all" && yearToCheck > 0) {
+                        let decStart = parseInt(selectedDecade);
+                        if (yearToCheck < decStart || yearToCheck >= decStart + 10) keep = false;
+                    } else if (selectedDecade !== "all" && yearToCheck === 0) keep = false;
+
+                    if (keep && mal.namn) {
+                        // Plocka ut efternamnet oavsett om mal.namn är "Efternamn, Förnamn" eller "Förnamn Efternamn"
+                        let cleanFull = String(mal.namn).split('(')[0].trim();
+                        let rawSurname = "";
+
+                        if (cleanFull.includes(',')) {
+                            rawSurname = cleanFull.split(',')[0].trim();
+                        } else {
+                            let parts = cleanFull.split(' ').filter(w => w && !/^[0-9]+$/.test(w));
+                            if (parts.length >= 2) {
+                                rawSurname = parts[parts.length - 1];
+                            }
+                        }
+
+                        let tvattatEfternamn = getNormalizedSurname(rawSurname);
+                        if (!tvattatEfternamn || tvattatEfternamn.toLowerCase() === 'okänd') return;
+
+                        if (!surnameCounts[tvattatEfternamn]) {
+                            surnameCounts[tvattatEfternamn] = { goals: 0, players: new Set() };
+                        }
+                        surnameCounts[tvattatEfternamn].goals++;
+                        surnameCounts[tvattatEfternamn].players.add(mal.namn);
+                    }
+                });
+
+                let surnameList = Object.keys(surnameCounts).map(n => ({
+                    namn: n, antal: surnameCounts[n].goals, spelare: surnameCounts[n].players.size
+                }));
+                // Sorterar likadant som Förnamnens Evolution (antal spelare, sedan antal mål)
+                // Tips: Byt till (b.antal - a.antal || b.spelare - a.spelare) om du vill sortera på flest mål först
+                surnameList.sort((a, b) => b.spelare - a.spelare || b.antal - a.antal);
+
+                let decadeText = (selectedDecade === "all") ? "ALLA TIDER" : selectedDecade + "-TALET";
+                let modeText = (timeMode === 'birth') ? "FÖDDA PÅ" : "SPELADE PÅ";
+
+                headHTML = `<tr>
+                    <th class="px-4 py-3 w-16 text-center">#</th>
+                    <th class="px-4 py-3 text-left">EFTERNAMN</th>
+                    <th class="px-4 py-3 text-center text-indigo-600 font-black">ANTAL SPELARE</th>
+                    <th class="px-4 py-3 text-right text-rose-600 font-black">MÅL (${modeText} ${decadeText})</th>
+                </tr>`;
+
+                if (surnameList.length === 0) {
+                    bodyHTML = `<tr><td colspan="4" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen efternamnsdata för denna epok.</td></tr>`;
+                } else {
+                    bodyHTML = surnameList.slice(0, 50).map((n, i) => {
+                        return `<tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle">${i + 1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 text-lg align-middle">${n.namn}</td>
+                            <td class="px-4 py-3 text-center font-bold text-indigo-600 text-lg align-middle">${n.spelare} st</td>
+                            <td class="px-4 py-3 text-right font-black text-rose-600 text-xl align-middle">${n.antal}</td>
+                        </tr>`;
+                    }).join('');
+                }
+            }
+
+            // ----------------------------------------------------
+            // 📊 VY 2: Födelsemånad (RAE) - ANDEL SPELARE
+            // ----------------------------------------------------
+            else if (view === 'rae_analysis') {
+                let monthData = {1: {goals:0, p:new Set()}, 2: {goals:0, p:new Set()}, 3: {goals:0, p:new Set()}, 4: {goals:0, p:new Set()}, 5: {goals:0, p:new Set()}, 6: {goals:0, p:new Set()}, 7: {goals:0, p:new Set()}, 8: {goals:0, p:new Set()}, 9: {goals:0, p:new Set()}, 10: {goals:0, p:new Set()}, 11: {goals:0, p:new Set()}, 12: {goals:0, p:new Set()}};
+                let totalValidGoals = 0;
+                let totalValidPlayers = new Set();
+                
+                const monthNames = ["", "Januari", "Februari", "Mars", "April", "Maj", "Juni", "Juli", "Augusti", "September", "Oktober", "November", "December"];
+                const qColors = { 1:"#3b82f6", 2:"#10b981", 3:"#f59e0b", 4:"#ef4444" }; 
+                
+                allaMal.forEach(mal => {
+                    // FILTER: Bort med självmål!
+                    if (mal.fornamn.toLowerCase().includes("självmål")) return;
+                    if (mal.namn && mal.namn.toLowerCase().includes("självmål")) return;
+
+                    if (mal.f_manad > 0 && mal.f_manad <= 12) {
+                        let yearToCheck = (timeMode === 'birth') ? mal.f_ar : mal.match_ar;
+                        let keep = true;
+                        if (selectedDecade !== "all" && yearToCheck > 0) {
+                            let decStart = parseInt(selectedDecade);
+                            if (yearToCheck < decStart || yearToCheck >= decStart + 10) keep = false;
+                        } else if (selectedDecade !== "all" && yearToCheck === 0) keep = false;
+
+                        if (keep) {
+                            monthData[mal.f_manad].goals++;
+                            if (mal.namn) {
+                                monthData[mal.f_manad].p.add(mal.namn);
+                                totalValidPlayers.add(mal.namn);
+                            }
+                            totalValidGoals++;
+                        }
+                    }
+                });
+
+                let decadeText = (selectedDecade === "all") ? "ALLA TIDER" : selectedDecade + "-TALET";
+                let modeText = (timeMode === 'birth') ? "FÖDDA PÅ" : "SPELADE PÅ";
+                let totPlayersCount = totalValidPlayers.size;
+
+                headHTML = `<tr>
+                    <th class="px-4 py-3 w-16 text-center">Kvartal</th>
+                    <th class="px-4 py-3 text-left">FÖDELSEMÅNAD</th>
+                    <th class="px-4 py-3 text-center text-indigo-600 font-black">SPELARE</th>
+                    <th class="px-4 py-3 text-left w-1/4">ANDEL SPELARE (%)</th>
+                    <th class="px-4 py-3 text-right text-rose-600 font-black">MÅL</th>
+                </tr>`;
+                
+                if (totPlayersCount === 0) {
+                    bodyHTML = `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen spelardata med födelsemånad hittades för ${decadeText}.</td></tr>`;
+                } else {
+                    let mList = [];
+                    for(let i=1; i<=12; i++) {
+                        let q = Math.ceil(i / 3);
+                        // NYTT: Nu beräknar vi procent baserat på antalet unika SPELARE!
+                        let perc = ((monthData[i].p.size / totPlayersCount) * 100).toFixed(1);
+                        mList.push({ manad: i, namn: monthNames[i], antal: monthData[i].goals, spelare: monthData[i].p.size, kvartal: q, procent: perc });
+                    }
+                    
+                    bodyHTML = mList.map(m => {
+                        return `<tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                            <td class="px-4 py-3 text-center font-black align-middle" style="color: ${qColors[m.kvartal]}">Q${m.kvartal}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 align-middle">${m.namn}</td>
+                            <td class="px-4 py-3 text-center font-bold text-indigo-600 text-lg align-middle">${m.spelare} st</td>
+                            <td class="px-4 py-3 align-middle">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
+                                        <div class="h-2.5" style="width: ${m.procent}%; background-color: ${qColors[m.kvartal]}"></div>
+                                    </div>
+                                    <span class="text-xs font-bold text-slate-500 w-12 text-right">${m.procent}%</span>
+                                </div>
+                            </td>
+                            <td class="px-4 py-3 text-right font-black text-rose-600 text-lg align-middle">${m.antal}</td>
+                        </tr>`;
+                    }).join('');
+                    
+                    bodyHTML += `<tr class="bg-slate-100 border-t-2 border-slate-300">
+                        <td colspan="2" class="px-4 py-3 text-right font-bold text-slate-600 uppercase text-xs">Totala värden (${modeText} ${decadeText}):</td>
+                        <td class="px-4 py-3 text-center font-black text-indigo-800 text-lg">${totPlayersCount} st</td>
+                        <td class="px-4 py-3"></td>
+                        <td class="px-4 py-3 text-right font-black text-slate-800 text-xl">${totalValidGoals}</td>
+                    </tr>`;
+                }
+            }        
+
+        // ----------------------------------------------------
+            // ⏳ VY 3: Karriärfönster (Längst målskytte-karriär)
+            // ----------------------------------------------------
+            else if (view === 'career_window') {
+                let playerStats = {};
+                
+                allaMal.forEach(mal => {
+                    if (!mal.namn || mal.match_ar === 0) return;
+                    if (mal.namn.toLowerCase().includes("självmål")) return;
+
+                    if (!playerStats[mal.namn]) {
+                        playerStats[mal.namn] = { first_yr: 9999, last_yr: 0, goals: 0, f_ar: mal.f_ar, goal_years: new Set() };
+                    }
+                    
+                    if (mal.match_ar < playerStats[mal.namn].first_yr) playerStats[mal.namn].first_yr = mal.match_ar;
+                    if (mal.match_ar > playerStats[mal.namn].last_yr) playerStats[mal.namn].last_yr = mal.match_ar;
+                    playerStats[mal.namn].goals++;
+                    
+                    playerStats[mal.namn].goal_years.add(mal.match_ar);
+                });
+
+                let careerList = [];
+                for (let p in playerStats) {
+                    let s = playerStats[p];
+                    let span = (s.last_yr - s.first_yr) + 1; 
+                    let activeYearsCount = s.goal_years.size;
+                    
+                    let maxGap = 0;
+                    if (activeYearsCount > 0) {
+                        let sortedYears = Array.from(s.goal_years).sort((a, b) => a - b);
+                        for (let i = 1; i < sortedYears.length; i++) {
+                            let gap = sortedYears[i] - sortedYears[i-1] - 1;
+                            if (gap > maxGap) {
+                                maxGap = gap;
+                            }
+                        }
+                    }
+
+                    let yearToCheck = (timeMode === 'birth') ? s.f_ar : s.last_yr; 
+                    let keep = true;
+                    if (selectedDecade !== "all" && yearToCheck > 0) {
+                        let decStart = parseInt(selectedDecade);
+                        if (yearToCheck < decStart || yearToCheck >= decStart + 10) keep = false;
+                    } else if (selectedDecade !== "all" && yearToCheck === 0) keep = false;
+
+                    if (keep && span >= 2) {
+                        careerList.push({
+                            namn: p, span: span, first: s.first_yr, last: s.last_yr, goals: s.goals, f_ar: s.f_ar,
+                            activeYrs: activeYearsCount, maxGap: maxGap
+                        });
+                    }
+                }
+
+                careerList.sort((a, b) => b.span - a.span || b.activeYrs - a.activeYrs || b.goals - a.goals);
+
+                let decadeText = (selectedDecade === "all") ? "ALLA TIDER" : selectedDecade + "-TALET";
+                let modeText = (timeMode === 'birth') ? "FÖDDA PÅ" : "AVSLUTADE KARRIÄREN PÅ";
+
+                headHTML = `<tr>
+                    <th class="px-4 py-3 w-16 text-center">#</th>
+                    <th class="px-4 py-3 text-left">SPELARE</th>
+                    <th class="px-4 py-3 text-center text-slate-500">PERIOD</th>
+                    <th class="px-4 py-3 text-center text-indigo-600 font-black">SPANN</th>
+                    <th class="px-4 py-3 text-center text-emerald-600 font-bold" title="Antal kalenderår som spelaren gjort mål">MÅLÅR</th>
+                    <th class="px-4 py-3 text-center text-amber-600 font-bold" title="Längsta sviten av år helt utan mål (Utlandsproffs?)">MAX UPPEHÅLL</th>
+                    <th class="px-4 py-3 text-right text-rose-600 font-black">MÅL TOTALT</th>
+                </tr>`;
+
+                if (careerList.length === 0) {
+                    bodyHTML = `<tr><td colspan="7" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen flerårig karriärdata hittades för ${decadeText}.</td></tr>`;
+                } else {
+                    bodyHTML = careerList.slice(0, 50).map((n, i) => {
+                        let cleanName = String(n.namn).replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+                        let safeRawName = String(n.namn).replace(/'/g, "\\'"); 
+                        
+                        let fYearText = (n.f_ar > 0) ? `<span class="text-xs text-slate-400 block mt-0.5">Född: ${n.f_ar}</span>` : "";
+                        let gapHtml = (n.maxGap >= 3) ? `<span class="bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">${n.maxGap} år</span>` : `${n.maxGap} år`;
+
+                        // NYTT: Hela raden är klickbar (onclick) och har 'group' + hover-färgerna från din design
+                        return `<tr onclick="if(window.openScorerModal) window.openScorerModal('${safeRawName}')" 
+                                    class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400 align-middle">${i+1}</td>
+                            <td class="px-4 py-3 align-middle">
+                                <!-- Group-hover gör att texten blir blå (eller vald färg) när musen är var som helst på raden! -->
+                                <span class="font-bold text-slate-800 text-lg group-hover:text-blue-600 transition-colors">
+                                    ${cleanName}
+                                </span>
+                                ${fYearText}
+                            </td>
+                            <td class="px-4 py-3 text-center font-medium text-slate-500 align-middle text-sm">${n.first}–${n.last}</td>
+                            <td class="px-4 py-3 text-center font-black text-indigo-600 text-lg align-middle">${n.span} år</td>
+                            <td class="px-4 py-3 text-center font-bold text-emerald-600 text-lg align-middle">${n.activeYrs} st</td>
+                            <td class="px-4 py-3 text-center font-bold text-amber-600 text-md align-middle">${gapHtml}</td>
+                            <td class="px-4 py-3 text-right font-black text-rose-600 text-xl align-middle">${n.goals}</td>
+                        </tr>`;
+                    }).join('');
+                    
+                    bodyHTML += `<tr class="bg-slate-100 border-t-2 border-slate-300">
+                        <td colspan="7" class="px-4 py-3 text-center font-bold text-slate-500 text-xs">Klicka var som helst på en rad för att se den fullständiga spelarprofilen.</td>
+                    </tr>`;
+                }
+            } // <-- Stänger career_window-blocket
+
+            // ----------------------------------------------------
+            // 📈 VY 4: Åldersutveckling över tid (Graf & Tabell)
+            // ----------------------------------------------------
+            else if (view === 'demografi_age_trends') {
+                // 1. Vilket mätvärde tittar vi på? (Sparat globalt så det överlever uppdateringar)
+                let metric = window.current_demografi_age_metric || 'all'; // 'all', 'debut', 'last'
+                
+                // 2. Förbered databas per årtionde (t.ex. 1920 till 2020)
+                let decadesData = {};
+                
+                // 3. Analysera alla spelare för att hitta exakt när de debuterade och slutade
+                let pStats = {};
+                allaMal.forEach(mal => {
+                    if (!mal.namn || mal.match_ar === 0 || mal.f_ar === 0) return;
+                    if (mal.namn.toLowerCase().includes("självmål")) return;
+
+                    if (!pStats[mal.namn]) {
+                        pStats[mal.namn] = { first: 9999, last: 0, f_ar: mal.f_ar };
+                    }
+                    if (mal.match_ar < pStats[mal.namn].first) pStats[mal.namn].first = mal.match_ar;
+                    if (mal.match_ar > pStats[mal.namn].last) pStats[mal.namn].last = mal.match_ar;
+                    
+                    // X-axeln: Styrs av om du har valt "Match" eller "Född"
+                    let dec = Math.floor(((timeMode === 'birth') ? mal.f_ar : mal.match_ar) / 10) * 10;
+                    if (dec >= 1880) { // Sortera bort extremt skräpdata
+                        if (!decadesData[dec]) decadesData[dec] = { all: [], debut: [], last: [] };
+                        decadesData[dec].all.push(mal.match_ar - mal.f_ar); // Deras ålder vid målet
+                    }
+                });
+
+                // För 'debut' och 'last', sortera in dem baserat på vald X-axel
+                for (let p in pStats) {
+                    let s = pStats[p];
+                    
+                    // Om vi kollar Födda, ska alla deras mål (debut och sista) hamna i det årtionde de föddes
+                    let baseDec = (timeMode === 'birth') ? Math.floor(s.f_ar / 10) * 10 : null;
+                    
+                    let firstDec = (timeMode === 'birth') ? baseDec : Math.floor(s.first / 10) * 10;
+                    if (firstDec && firstDec >= 1880) {
+                        if (!decadesData[firstDec]) decadesData[firstDec] = { all: [], debut: [], last: [] };
+                        decadesData[firstDec].debut.push(s.first - s.f_ar);
+                    }
+                    
+                    let lastDec = (timeMode === 'birth') ? baseDec : Math.floor(s.last / 10) * 10;
+                    if (lastDec && lastDec >= 1880) {
+                        if (!decadesData[lastDec]) decadesData[lastDec] = { all: [], debut: [], last: [] };
+                        decadesData[lastDec].last.push(s.last - s.f_ar);
+                    }
+                }
+
+                // 4. Räkna ut snitten och förbered graf-data
+                let labels = [];
+                let avgData = [];
+                let counts = [];
+                
+                Object.keys(decadesData).sort().forEach(dec => {
+                    let list = decadesData[dec][metric];
+                    if (list.length > 5) { // Visa bara decennier med mer än 5 data-punkter för statistisk säkerhet
+                        let sum = list.reduce((a, b) => a + b, 0);
+                        labels.push(dec + "-talet");
+                        avgData.push(sum / list.length);
+                        counts.push(list.length);
+                    }
+                });
+
+                // Titlar för UI
+                let metricTitles = {
+                    'all': 'Ålder snitt (alla mål)',
+                    'debut': 'Ålder vid första målet',
+                    'last': 'Ålder vid sista målet'
+                };
+                let currentTitle = metricTitles[metric];
+
+                // 5. Bygg HeadHTML (Här injicerar vi vår egen rullista OCH graf-switchen direkt i tabellhuvudet!)
+                headHTML = `<tr>
+                    <td colspan="3" class="px-4 py-3 bg-slate-50 border-b border-slate-200">
+                        <div class="flex flex-col sm:flex-row justify-between items-center gap-4">
+                            <div class="flex items-center gap-2">
+                                <span class="font-bold text-slate-700 text-sm">Analysera:</span>
+                                <select onchange="window.current_demografi_age_metric=this.value; window.renderEventRecords()" 
+                                        class="bg-white border border-slate-300 text-slate-800 text-sm rounded focus:ring-indigo-500 focus:border-indigo-500 p-1.5 font-bold shadow-sm outline-none cursor-pointer">
+                                    <option value="all" ${metric==='all'?'selected':''}>Snittålder (Alla mål)</option>
+                                    <option value="debut" ${metric==='debut'?'selected':''}>Debutålder (Första målet)</option>
+                                    <option value="last" ${metric==='last'?'selected':''}>Avslutningsålder (Sista målet)</option>
+                                </select>
+                            </div>
+                            
+                            <label class="inline-flex items-center cursor-pointer">
+                                <span class="mr-3 text-sm font-bold text-slate-600">Visa Tabell</span>
+                                <input type="checkbox" id="demografi-chart-toggle" class="sr-only peer" checked onchange="
+                                    document.getElementById('demo-chart-container').classList.toggle('hidden');
+                                    document.getElementById('demo-table-container').classList.toggle('hidden');
+                                ">
+                                <div class="relative w-11 h-6 bg-slate-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                                <span class="ml-3 text-sm font-bold text-indigo-700">Visa Graf</span>
+                            </label>
+                        </div>
+                    </td>
+                </tr>`;
+
+                // 6. Bygg BodyHTML med både Graf-canvasen OCH en dold Tabell
+                if (labels.length === 0) {
+                    bodyHTML = `<tr><td colspan="3" class="px-4 py-8 text-center text-slate-500 font-bold">Inget åldersdata hittades.</td></tr>`;
+                } else {
+                    let rows = labels.map((lbl, i) => `
+                        <tr class="border-b border-slate-100 hover:bg-slate-50">
+                            <td class="px-4 py-2 font-bold text-slate-700">${lbl}</td>
+                            <td class="px-4 py-2 text-center font-black text-indigo-700 text-lg">${avgData[i].toFixed(2).replace('.', ',')} år</td>
+                            <td class="px-4 py-2 text-right font-medium text-slate-500">${counts[i]} spelare/mål</td>
+                        </tr>
+                    `).join('');
+
+                    bodyHTML = `<tr>
+                        <td colspan="3" class="p-0">
+                            
+                            <!-- GRAF-CONTAINERN (Synlig som standard) -->
+                            <div id="demo-chart-container" class="w-full p-4 bg-white" style="height: 350px;">
+                                <canvas id="demoAgeCanvas"></canvas>
+                            </div>
+                            
+                            <!-- TABELL-CONTAINERN (Dold som standard) -->
+                            <div id="demo-table-container" class="hidden w-full bg-white">
+                                <table class="w-full text-sm text-left">
+                                    <thead class="text-xs text-slate-500 uppercase bg-slate-50">
+                                        <tr>
+                                            <th class="px-4 py-3">Årtionde</th>
+                                            <th class="px-4 py-3 text-center">Snittålder</th>
+                                            <th class="px-4 py-3 text-right">Datamängd</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>${rows}</tbody>
+                                </table>
+                            </div>
+                            
+                        </td>
+                    </tr>`;
+
+                    // 7. MAGIN: Ropa på Chart.js exakt efter att HTML-koden har målats ut på skärmen!
+                    setTimeout(() => {
+                        let canvas = document.getElementById('demoAgeCanvas');
+                        if (!canvas) return;
+                        
+                        if (window.demoAgeChartInstance) window.demoAgeChartInstance.destroy();
+                        
+                        window.demoAgeChartInstance = new Chart(canvas.getContext('2d'), {
+                            type: 'line',
+                            data: {
+                                labels: labels,
+                                datasets: [{
+                                    label: currentTitle,
+                                    data: avgData,
+                                    borderColor: '#4f46e5',
+                                    backgroundColor: 'rgba(79, 70, 229, 0.1)',
+                                    borderWidth: 3,
+                                    pointBackgroundColor: '#ffffff',
+                                    pointBorderColor: '#4f46e5',
+                                    pointBorderWidth: 2,
+                                    pointRadius: 5,
+                                    pointHoverRadius: 8,
+                                    fill: true,
+                                    tension: 0.4
+                                }]
+                            },
+                            options: {
+                                responsive: true, maintainAspectRatio: false,
+                                plugins: {
+                                    legend: { display: false },
+                                    tooltip: {
+                                        callbacks: {
+                                            label: function(context) {
+                                                let idx = context.dataIndex;
+                                                return ` ${context.raw.toFixed(2).replace('.', ',')} år (baserat på ${counts[idx]} poster)`;
+                                            }
+                                        }
+                                    }
+                                },
+                                scales: {
+                                    y: {
+                                        suggestedMin: Math.floor(Math.min(...avgData)) - 1,
+                                        suggestedMax: Math.ceil(Math.max(...avgData)) + 1
+                                    },
+                                    x: { grid: { display: false } }
+                                }
+                            }
+                        });
+                    }, 50); // 50 millisekunder delay så webbläsaren hinner rita ut Canvasen innan Chart.js anfaller
+                }
+            } // <-- Stänger demografi_age_trends
+            // ----------------------------------------------------
+            // 🛡️ VY 5: Klubbnomader & Ikoner (Lojalitet vs Flyttlass)
+            // ----------------------------------------------------
+            else if (view === 'demografi_loyalty') {
+                let pStats = {};
+
+                allaMal.forEach(mal => {
+                    if (!mal.namn || mal.match_ar === 0) return;
+                    if (mal.namn.toLowerCase().includes("självmål")) return;
+                    
+                    let raw = mal.namn;
+                    let club = mal.lag || mal.Klubb || mal.team || mal.Hemmalag; 
+                    if (!club) return; 
+
+                    if (!pStats[raw]) pStats[raw] = { goals: 0, clubs: new Set(), rawName: raw };
+                    pStats[raw].goals++;
+                    pStats[raw].clubs.add(club);
+                });
+
+                let loyal = [];
+                let nomads = [];
+
+                for (let raw in pStats) {
+                    let s = pStats[raw];
+                    let cCount = s.clubs.size;
+                    let cleanName = (typeof window.formatPersonName === 'function'
+                        ? window.formatPersonName(s.rawName)
+                        : s.rawName
+                    ).replace(/\\s*\\([^)]*\\)/g, "").trim();
+                    
+                    if (cCount === 1 && s.goals >= 10) { 
+                        loyal.push({ cleanName: cleanName, rawName: s.rawName, goals: s.goals, club: Array.from(s.clubs)[0] });
+                    } else if (cCount >= 3) { 
+                        nomads.push({ cleanName: cleanName, rawName: s.rawName, goals: s.goals, clubs: Array.from(s.clubs), cCount: cCount });
+                    }
+                }
+
+                loyal.sort((a, b) => b.goals - a.goals);
+                nomads.sort((a, b) => b.cCount - a.cCount || b.goals - a.goals);
+
+                headHTML = `<tr><td class="p-0 border-0"></td></tr>`; 
+                
+                let loyalHtml = loyal.slice(0, 30).map((p, i) => {
+                    let safeRaw = String(p.rawName).replace(/'/g, "\\'");
+                    return `<tr onclick="if(window.openScorerModal) window.openScorerModal('${safeRaw}')" class="border-b border-slate-100 hover:bg-emerald-50/50 cursor-pointer group transition-colors"><td class="px-3 py-2 text-center text-slate-400 font-bold w-8">${i+1}</td><td class="px-3 py-2 font-bold text-slate-800 group-hover:text-emerald-700 transition-colors">${p.cleanName}</td><td class="px-3 py-2 text-slate-600 text-sm truncate max-w-[120px]">${p.club}</td><td class="px-3 py-2 text-right font-black text-emerald-600">${p.goals}</td></tr>`;
+                }).join('');
+                if (loyalHtml === "") loyalHtml = `<tr><td colspan="4" class="px-3 py-4 text-center text-slate-400 font-medium">Inga enklubbs-ikoner hittades (saknas 'lag' i Python?).</td></tr>`;
+
+                let nomadHtml = nomads.slice(0, 30).map((p, i) => {
+                    let safeRaw = String(p.rawName).replace(/'/g, "\\'");
+                    let clubStr = p.clubs.join(", ");
+                    return `<tr onclick="if(window.openScorerModal) window.openScorerModal('${safeRaw}')" class="border-b border-slate-100 hover:bg-indigo-50/50 cursor-pointer group transition-colors"><td class="px-3 py-2 text-center text-slate-400 font-bold w-8">${i+1}</td><td class="px-3 py-2 font-bold text-slate-800 group-hover:text-indigo-700 transition-colors">${p.cleanName}</td><td class="px-3 py-2 text-center font-black text-indigo-600 text-lg">${p.cCount}</td><td class="px-3 py-2 text-xs text-slate-500 truncate max-w-[120px]" title="${clubStr}">${clubStr}</td></tr>`;
+                }).join('');
+                if (nomadHtml === "") nomadHtml = `<tr><td colspan="4" class="px-3 py-4 text-center text-slate-400 font-medium">Inga nomader hittades.</td></tr>`;
+
+                bodyHTML = `<tr><td class="p-0 border-0"><div class="grid grid-cols-1 lg:grid-cols-2 gap-6 p-4 bg-slate-50/50"><div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden h-fit"><div class="bg-emerald-50 px-4 py-3 border-b border-emerald-100 flex items-center gap-2"><span class="text-xl">🛡️</span><h3 class="font-bold text-emerald-800">Enklubbs-ikoner</h3><span class="text-xs text-emerald-600 ml-auto font-medium bg-emerald-100/50 px-2 py-0.5 rounded">Minst 10 mål</span></div><div class="overflow-x-auto"><table class="w-full text-left text-sm whitespace-nowrap"><thead class="text-xs text-slate-500 uppercase bg-slate-50 border-b border-slate-200"><tr><th class="px-3 py-2 text-center">#</th><th class="px-3 py-2">Spelare</th><th class="px-3 py-2">Klubb</th><th class="px-3 py-2 text-right">Mål</th></tr></thead><tbody>${loyalHtml}</tbody></table></div></div><div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden h-fit"><div class="bg-indigo-50 px-4 py-3 border-b border-indigo-100 flex items-center gap-2"><span class="text-xl">🧳</span><h3 class="font-bold text-indigo-800">Klubbnomader</h3><span class="text-xs text-indigo-600 ml-auto font-medium bg-indigo-100/50 px-2 py-0.5 rounded">Minst 3 klubbar</span></div><div class="overflow-x-auto"><table class="w-full text-left text-sm whitespace-nowrap"><thead class="text-xs text-slate-500 uppercase bg-slate-50 border-b border-slate-200"><tr><th class="px-3 py-2 text-center">#</th><th class="px-3 py-2">Spelare</th><th class="px-3 py-2 text-center">Antal</th><th class="px-3 py-2">Klubbar</th></tr></thead><tbody>${nomadHtml}</tbody></table></div></div></div></td></tr>`;
+            } // <-- Stänger demografi_loyalty
+            // ----------------------------------------------------
+            // 🌊 VY 6: Generationsvågen (Area Chart 100%)
+            // ----------------------------------------------------
+            else if (view === 'demografi_wave') {
+                let seasonData = {};
+                let allDecades = new Set();
+
+                // 1. Skanna måldatabasen för att samla mål per säsong och födelseårtionde
+                allaMal.forEach(mal => {
+                    if (!mal.f_ar || !mal.match_ar || mal.match_ar === 0) return;
+                    if (mal.namn && mal.namn.toLowerCase().includes("självmål")) return;
+
+                    let season = mal.match_ar; // Du kan byta till mal.sas om du har säsongssträngen
+                    let fDecade = Math.floor(mal.f_ar / 10) * 10;
+                    
+                    // Rensa bort skräpdata (orimliga åldrar)
+                    if (fDecade < 1880 || fDecade > 2020) return;
+                    
+                    allDecades.add(fDecade);
+
+                    if (!seasonData[season]) seasonData[season] = { total: 0, decades: {} };
+                    seasonData[season].total++;
+                    
+                    if (!seasonData[season].decades[fDecade]) seasonData[season].decades[fDecade] = 0;
+                    seasonData[season].decades[fDecade]++;
+                });
+
+                // Sortera data i ordning
+                let sortedSeasons = Object.keys(seasonData).sort((a, b) => parseInt(a) - parseInt(b));
+                let sortedDecades = Array.from(allDecades).sort((a, b) => a - b);
+
+                // Vi tvingar fram ett eget HTML-skal där vi ska rita upp Canvasen (precis som vi gör för Händelse-trender)
+                headHTML = `<tr><td class="p-0 border-0"></td></tr>`;
+                
+                bodyHTML = `
+                <tr>
+                    <td class="p-0 border-0">
+                        <div class="bg-white rounded-lg shadow-sm border border-slate-200 p-6 m-4 fade-in relative">
+                            
+                            <div class="flex justify-between items-center mb-6 border-b border-slate-100 pb-4">
+                                <div>
+                                    <h3 class="font-bold text-xl text-slate-800 flex items-center gap-2">🌊 Generationsvågen</h3>
+                                    <p class="text-sm text-slate-500 mt-1">Grafen visar hur stor andel av målen (%) varje födelsegeneration stått för över tid.</p>
+                                </div>
+                            </div>
+                            
+                            <div class="relative w-full" style="height: 500px;">
+                                <canvas id="generationWaveChart"></canvas>
+                            </div>
+                            
+                        </div>
+                    </td>
+                </tr>`;
+
+                // Vi ber webbläsaren rita upp grafen i nästa mikrosekund när HTML är på plats!
+                setTimeout(() => {
+                    let ctx = document.getElementById('generationWaveChart');
+                    if (!ctx) return;
+
+                    // Spektrum från varma (äldre) till kalla/neon (yngre) färger
+                    const decadeColors = {
+                        1920: 'rgba(153, 27, 27, 0.8)',   // Red 800
+                        1930: 'rgba(194, 65, 12, 0.8)',   // Orange 700
+                        1940: 'rgba(217, 119, 6, 0.8)',   // Amber 600
+                        1950: 'rgba(234, 179, 8, 0.8)',   // Yellow 500
+                        1960: 'rgba(101, 163, 13, 0.8)',  // Lime 600
+                        1970: 'rgba(16, 185, 129, 0.8)',  // Emerald 500
+                        1980: 'rgba(6, 182, 212, 0.8)',   // Cyan 500
+                        1990: 'rgba(59, 130, 246, 0.8)',  // Blue 500
+                        2000: 'rgba(147, 51, 234, 0.8)',  // Purple 600
+                        2010: 'rgba(236, 72, 153, 0.8)',   // Pink 500
+                        2020: 'rgba(153, 27, 27, 0.8)'   // Red 800
+                    };
+
+                    let datasets = sortedDecades.map(dec => {
+                        let dataPoints = sortedSeasons.map(s => {
+                            let total = seasonData[s].total;
+                            let count = seasonData[s].decades[dec] || 0;
+                            // Räkna ut procent av totala målen den säsongen
+                            return total > 0 ? ((count / total) * 100).toFixed(1) : 0;
+                        });
+
+                        return {
+                            label: `${dec}-talister`,
+                            data: dataPoints,
+                            fill: true, // Detta skapar Arean!
+                            backgroundColor: decadeColors[dec] || 'rgba(148, 163, 184, 0.7)', // Default slate
+                            borderColor: 'transparent',
+                            pointRadius: 0, // Dölj punkter för en renare våg
+                            pointHoverRadius: 5
+                        };
+                    });
+
+                    // Rita grafen (Förstör gammal graf om den finns)
+                    if (window.generationChartInstance) window.generationChartInstance.destroy();
+                    
+                    window.generationChartInstance = new Chart(ctx, {
+                        type: 'line',
+                        data: {
+                            labels: sortedSeasons,
+                            datasets: datasets
+                        },
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            interaction: {
+                                mode: 'index',
+                                intersect: false,
+                            },
+                            plugins: {
+                                legend: {
+                                    position: 'top',
+                                    reverse: true, // Visar yngst överst
+                                    labels: { font: { family: "'Inter', sans-serif" } }
+                                },
+                                tooltip: {
+                                    callbacks: {
+                                        label: function(context) {
+                                            return `${context.dataset.label}: ${context.parsed.y}% av målen`;
+                                        }
+                                    }
+                                }
+                            },
+                            scales: {
+                                x: {
+                                    grid: { display: false },
+                                    title: { display: true, text: 'Säsong', font: { weight: 'bold' } }
+                                },
+                                y: {
+                                    stacked: true, // STACKED AREA MAGIC! 🎩
+                                    min: 0,
+                                    max: 100,
+                                    title: { display: true, text: 'Andel av målen (%)', font: { weight: 'bold' } },
+                                    ticks: {
+                                        callback: function(value) { return value + '%'; }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }, 100);
+            } // <-- Stänger demografi_wave
+            // ----------------------------------------------------
+            // 🎓 VY 7: Mentorn & Lärlingen (Största åldersgapet i en trupp)
+            // ----------------------------------------------------
+            else if (view === 'demografi_mentor') {
+                let gaps = [];
+                let teamSquads = {}; 
+
+                allaMal.forEach(mal => {
+                    let club = mal.lag || mal.Klubb || mal.team || mal.Hemmalag;
+                    let season = mal.match_ar || mal.sas; 
+                    let rawName = mal.namn;
+
+                    if (!rawName || !club || !season || rawName.toLowerCase().includes("självmål")) return;
+
+                    let fYear = parseInt(mal.f_ar);
+                    if (!fYear || isNaN(fYear) || fYear < 1880) return; 
+
+                    if (!teamSquads[season]) teamSquads[season] = {};
+                    if (!teamSquads[season][club]) teamSquads[season][club] = new Map(); 
+                    
+                    // NYTT: Applicera Regex-kvasten PÅ resultatet oavsett var det kom ifrån!
+                    let rawClean = typeof window.formatPersonName === 'function' ? window.formatPersonName(rawName) : rawName;
+                    let superClean = rawClean.replace(/\\s*\\(\\d{4}\\)/g, "").replace(/\\(\\s*\\)/g, "").trim();
+
+                    teamSquads[season][club].set(rawName, {
+                        rawName: rawName,
+                        cleanName: superClean,
+                        birthYear: fYear
+                    });
+                });
+
+                Object.keys(teamSquads).forEach(season => {
+                    Object.keys(teamSquads[season]).forEach(klubb => {
+                        let squad = Array.from(teamSquads[season][klubb].values());
+                        if (squad.length < 2) return;
+
+                        squad.sort((a, b) => a.birthYear - b.birthYear);
+                        let mentor = squad[0]; 
+                        let apprentice = squad[squad.length - 1]; 
+                        let ageGap = apprentice.birthYear - mentor.birthYear;
+
+                        if (ageGap > 0) {
+                            gaps.push({
+                                season: typeof getSeasonName === 'function' ? getSeasonName(season) : season,
+                                seasonRaw: season,
+                                klubb: klubb,
+                                gap: ageGap,
+                                mentor: mentor,
+                                apprentice: apprentice
+                            });
+                        }
+                    });
+                });
+
+                gaps.sort((a, b) => b.gap - a.gap || String(b.seasonRaw).localeCompare(String(a.seasonRaw)));
+
+                let uniqueGaps = [];
+                let seenPairs = new Set();
+                gaps.forEach(g => {
+                    let pairKey = `${g.klubb}_${g.mentor.rawName}_${g.apprentice.rawName}`;
+                    if (!seenPairs.has(pairKey)) {
+                        seenPairs.add(pairKey);
+                        uniqueGaps.push(g);
+                    }
+                });
+
+                headHTML = `<tr><td class="p-0 border-0"></td></tr>`; 
+                if (uniqueGaps.length === 0) {
+                    bodyHTML = `<tr><td class="px-4 py-8 text-center text-rose-500 font-bold">Kunde inte hitta tillräckligt med åldersdata.</td></tr>`;
+                } else {
+                    let topHtml = uniqueGaps.slice(0, 50).map((g, i) => {
+                        let safeMentor = String(g.mentor.rawName).replace(/'/g, "\\'");
+                        let safeApprentice = String(g.apprentice.rawName).replace(/'/g, "\\'");
+                        return `<div class="flex flex-col md:flex-row items-center justify-between bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-4 hover:border-blue-300 hover:shadow-md transition-all group"><div class="flex items-center gap-4 w-full md:w-1/3 mb-4 md:mb-0"><div class="bg-slate-100 text-slate-500 font-black text-xl w-12 h-12 flex items-center justify-center rounded-full border border-slate-200">${i+1}</div><div><div class="text-sm font-bold text-slate-500 uppercase tracking-widest">${g.season}</div><div class="text-xl font-black text-slate-800">${g.klubb}</div><div class="text-blue-600 font-bold text-sm bg-blue-50 px-2 py-0.5 rounded inline-block mt-1">Åldersgap: ${g.gap} år</div></div></div><div class="flex flex-row items-center gap-4 w-full md:w-2/3"><div onclick="if(window.openScorerModal) window.openScorerModal('${safeMentor}')" class="flex-1 bg-gradient-to-br from-slate-50 to-slate-100 p-3 rounded-lg border border-slate-200 cursor-pointer hover:border-slate-400 transition-colors text-right relative"><div class="absolute -top-3 -right-2 text-2xl">🧙‍♂️</div><div class="text-[10px] uppercase font-bold text-slate-500 mb-1">Mentorn</div><div class="font-bold text-slate-800">${g.mentor.cleanName}</div><div class="text-xs text-slate-500">Född: ${g.mentor.birthYear}</div></div><div class="text-slate-300 font-black text-2xl px-2">VS</div><div onclick="if(window.openScorerModal) window.openScorerModal('${safeApprentice}')" class="flex-1 bg-gradient-to-bl from-blue-50 to-indigo-50 p-3 rounded-lg border border-blue-100 cursor-pointer hover:border-blue-400 transition-colors text-left relative"><div class="absolute -top-3 -left-2 text-2xl">🎓</div><div class="text-[10px] uppercase font-bold text-blue-500 mb-1">Lärlingen</div><div class="font-bold text-blue-900">${g.apprentice.cleanName}</div><div class="text-xs text-blue-600">Född: ${g.apprentice.birthYear}</div></div></div></div>`;
+                    }).join('');
+                    bodyHTML = `<tr><td class="p-0 border-0"><div class="bg-slate-50/50 p-4 lg:p-6 rounded-lg"><div class="mb-6"><h3 class="font-black text-2xl text-slate-800 flex items-center gap-2">🎓 Mentorn & Lärlingen</h3><p class="text-slate-600 mt-2">Det största åldersgapet mellan två målskyttar i samma lag under en och samma säsong.</p></div><div class="flex flex-col gap-2">${topHtml}</div></div></td></tr>`;
+                }
+            } // <-- Stänger demografi_mentor
+            // ----------------------------------------------------
+            // 🌠 VY 8: One-Season Wonders (Kometerna)
+            // ----------------------------------------------------
+            else if (view === 'demografi_wonders') {
+                let pStats = {};
+
+                // 1. Skanna ALLA historiska mål direkt från vår nyligen fixade allaMal!
+                allaMal.forEach(mal => {
+                    let rawName = mal.namn;
+                    let club = mal.lag || mal.Klubb || mal.team || mal.Hemmalag;
+                    let season = mal.match_ar || mal.sas; // Årtalet målet gjordes!
+
+                    if (!rawName || !club || !season || rawName.toLowerCase().includes("självmål")) return;
+
+                    if (!pStats[rawName]) {
+                        pStats[rawName] = { totalGoals: 0, seasons: new Set(), clubs: new Set(), rawName: rawName };
+                    }
+                    
+                    pStats[rawName].totalGoals++;
+                    pStats[rawName].seasons.add(season);
+                    pStats[rawName].clubs.add(club);
+                });
+
+                let wonders = [];
+
+                // 2. Komet-filtret: Exakt 1 unik säsong OCH minst 8 mål
+                for (let raw in pStats) {
+                    let s = pStats[raw];
+                    if (s.seasons.size === 1 && s.totalGoals >= 8) {
+                        let cleanName = typeof window.formatPersonName === 'function' ? window.formatPersonName(s.rawName) : s.rawName.replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+                        wonders.push({
+                            cleanName: cleanName,
+                            rawName: s.rawName,
+                            goals: s.totalGoals,
+                            season: Array.from(s.seasons)[0],
+                            clubs: Array.from(s.clubs).join(" / ")
+                        });
+                    }
+                }
+
+                // Sortera: Flest mål högst upp, sedan nyast säsong.
+                wonders.sort((a, b) => b.goals - a.goals || String(b.season).localeCompare(String(a.season)));
+
+                // 3. Bygg UI
+                headHTML = `<tr><td class="p-0 border-0"></td></tr>`; 
+                
+                if (wonders.length === 0) {
+                    bodyHTML = `<tr><td class="px-4 py-8 text-center text-rose-500 font-bold">Hittade inga spelare som uppfyller kraven för 'One-Season Wonders'. (Kräver minst 8 mål under en enda säsong).</td></tr>`;
+                } else {
+                    let topHtml = wonders.map((w, i) => {
+                        let safeRaw = String(w.rawName).replace(/'/g, "\\'");
+                        let rankColor = i < 3 ? "bg-amber-100 text-amber-600 border-amber-200" : "bg-slate-100 text-slate-500 border-slate-200";
+                        let star = i < 3 ? "⭐" : "🌠";
+                        
+                        return `
+                        <div onclick="if(window.openScorerModal) window.openScorerModal('${safeRaw}')" class="flex flex-col sm:flex-row justify-between items-start sm:items-center p-4 bg-white border border-slate-100 shadow-sm rounded-xl mb-3 cursor-pointer hover:border-amber-300 hover:shadow-md transition-all group">
+                            
+                            <div class="flex items-center gap-4">
+                                <div class="${rankColor} font-black text-xl w-12 h-12 flex items-center justify-center rounded-full border">${i+1}</div>
+                                <div>
+                                    <div class="font-black text-lg text-slate-800 group-hover:text-amber-700 transition-colors flex items-center gap-2">${w.cleanName} ${star}</div>
+                                    <div class="text-sm font-bold text-slate-500 mt-0.5">Säsong: <span class="text-slate-800">${typeof getSeasonName === 'function' ? getSeasonName(w.season) : w.season}</span></div>
+                                    <div class="text-xs text-slate-400 mt-1 uppercase tracking-wider">${w.clubs}</div>
+                                </div>
+                            </div>
+                            
+                            <div class="mt-4 sm:mt-0 flex flex-col items-end">
+                                <div class="text-3xl font-black text-amber-500 group-hover:scale-110 transition-transform origin-right">${w.goals}</div>
+                                <div class="text-[10px] font-bold text-slate-400 uppercase">Mål under karriären</div>
+                            </div>
+                            
+                        </div>`;
+                    }).join('');
+
+                    bodyHTML = `
+                    <tr>
+                        <td class="p-0 border-0">
+                            <div class="bg-gradient-to-br from-amber-50/50 to-orange-50/50 p-4 lg:p-6 rounded-lg">
+                                <div class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between">
+                                    <div>
+                                        <h3 class="font-black text-2xl text-amber-900 flex items-center gap-2">🌠 One-Season Wonders</h3>
+                                        <p class="text-amber-700/80 mt-2 font-medium">Blixtar från klar himmel: Spelare som dök upp, gjorde minst 8 mål under *exakt en* säsong, och sedan aldrig nätade igen.</p>
+                                    </div>
+                                </div>
+                                <div class="flex flex-col">
+                                    ${topHtml}
+                                </div>
+                            </div>
+                        </td>
+                    </tr>`;
+                }
+            } // <-- Stänger demografi_wonders
+            // ----------------------------------------------------
+            // 🤝 VY 9: Kompis-statistiken (Målduon)
+            // ----------------------------------------------------
+            else if (view === 'events_buddy') {
+                let duoStats = {};
+                let matchScorers = {}; 
+                let matchTeams = {}; 
+
+                // 1. Läs av din befintliga rullista för Hemma/Borta
+                let locFilter = 'all';
+                let locEl = document.getElementById('event-location-filter');
+                if (locEl) locFilter = locEl.value; // Fångar 'all', 'home' eller 'away'
+
+                // 2. Bygg en uppslagsbok för vilka som hade hemma- resp bortaplan
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        let mId = String(m.Match_ID || m.Matchnr);
+                        matchTeams[mId] = {
+                            home: String(m.Hemmalag).trim(),
+                            away: String(m.Bortalag).trim()
+                        };
+                    });
+                }
+
+                if (typeof allaMal !== 'undefined') {
+                    allaMal.forEach(mal => {
+                        let rawName = mal.namn;
+                        let club = mal.lag || mal.Klubb;
+                        let mId = mal.match_id || mal.datum; 
+
+                        if (!mId || !rawName || !club || rawName.toLowerCase().includes("självmål")) return;
+
+                        // 3. Hemma/Borta-filtret i aktion!
+                        if (locFilter !== 'all' && matchTeams[mId]) {
+                            let isHomeTeam = (club === matchTeams[mId].home);
+                            let isAwayTeam = (club === matchTeams[mId].away);
+                            
+                            // Om de valt 'home' och spelaren gjorde målet på bortaplan -> hoppa över målet!
+                            if (locFilter === 'home' && !isHomeTeam) return; 
+                            if (locFilter === 'away' && !isAwayTeam) return; 
+                        }
+
+                        if (!matchScorers[mId]) matchScorers[mId] = {};
+                        if (!matchScorers[mId][club]) matchScorers[mId][club] = {};
+                        if (!matchScorers[mId][club][rawName]) matchScorers[mId][club][rawName] = 0;
+                        
+                        matchScorers[mId][club][rawName]++; 
+                    });
+                }
+
+                for (let mId in matchScorers) {
+                    for (let club in matchScorers[mId]) {
+                        let scorersObj = matchScorers[mId][club];
+                        let scorers = Object.keys(scorersObj);
+                        
+                        if (scorers.length >= 2) {
+                            for (let i = 0; i < scorers.length; i++) {
+                                for (let j = i + 1; j < scorers.length; j++) {
+                                    let p1 = scorers[i];
+                                    let p2 = scorers[j];
+                                    
+                                    let pairArr = [p1, p2].sort();
+                                    let key = pairArr[0] + " | " + pairArr[1];
+
+                                    if (!duoStats[key]) {
+                                        duoStats[key] = { 
+                                            p1: pairArr[0], p2: pairArr[1], 
+                                            matches: 0, totalGoals: 0, p1_goals: 0, p2_goals: 0, 
+                                            clubs: new Set() 
+                                        };
+                                    }
+                                    
+                                    duoStats[key].matches++;
+                                    let p1_match_goals = scorersObj[duoStats[key].p1];
+                                    let p2_match_goals = scorersObj[duoStats[key].p2];
+                                    
+                                    duoStats[key].p1_goals += p1_match_goals;
+                                    duoStats[key].p2_goals += p2_match_goals;
+                                    duoStats[key].totalGoals += (p1_match_goals + p2_match_goals);
+                                    duoStats[key].clubs.add(club);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let duos = Object.values(duoStats);
+                duos.sort((a, b) => b.matches - a.matches || b.totalGoals - a.totalGoals);
+
+                headHTML = `<tr><td class="p-0 border-0"></td></tr>`; 
+                
+                if (duos.length === 0) {
+                    bodyHTML = `<tr><td class="px-4 py-8 text-center text-indigo-500 font-bold">Inga radarpar hittades för denna filtrering.</td></tr>`;
+                } else {
+                    let locationLabel = "";
+                    if (locFilter === 'home') locationLabel = "<span class='bg-emerald-100 text-emerald-800 text-xs px-2 py-0.5 rounded-full ml-2'>Endast Hemmaplan</span>";
+                    if (locFilter === 'away') locationLabel = "<span class='bg-rose-100 text-rose-800 text-xs px-2 py-0.5 rounded-full ml-2'>Endast Bortaplan</span>";
+
+                    let topHtml = duos.slice(0, 50).map((d, i) => {
+                        let safeP1 = String(d.p1).replace(/'/g, "\\'");
+                        let safeP2 = String(d.p2).replace(/'/g, "\\'");
+                        let cleanP1 = typeof window.formatPersonName === 'function' ? window.formatPersonName(d.p1) : d.p1.replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+                        let cleanP2 = typeof window.formatPersonName === 'function' ? window.formatPersonName(d.p2) : d.p2.replace(/\\s*\\(\\d{4}\\)/g, "").trim();
+                        let clubStr = Array.from(d.clubs).join(", ");
+                        
+                        return `
+                        <div class="flex flex-col md:flex-row items-center justify-between bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-4 hover:border-indigo-300 hover:shadow-md transition-all group">
+                            
+                            <div class="flex items-center gap-4 w-full md:w-1/3 mb-4 md:mb-0">
+                                <div class="bg-indigo-50 text-indigo-600 font-black text-xl w-12 h-12 flex items-center justify-center rounded-full border border-indigo-100">${i+1}</div>
+                                <div>
+                                    <div class="text-xl font-black text-slate-800 truncate max-w-[200px]" title="${clubStr}">${clubStr}</div>
+                                    <div class="text-sm font-bold text-slate-500 uppercase tracking-widest mt-1"><span class="text-indigo-600">${d.matches}</span> matcher tillsammans</div>
+                                    <div class="text-xs text-slate-400 mt-0.5">Totalt ${d.totalGoals} gemensamma mål</div>
+                                </div>
+                            </div>
+
+                            <div class="flex flex-row items-center gap-3 w-full md:w-2/3">
+                                <!-- Kompis 1 (med individuella mål) -->
+                                <div onclick="if(window.openScorerModal) window.openScorerModal('${safeP1}')" class="flex-1 bg-slate-50 p-3 rounded-lg border border-slate-200 cursor-pointer hover:border-indigo-400 hover:bg-indigo-50 transition-colors text-right relative">
+                                    <div class="font-bold text-slate-800">${cleanP1} <span class="text-xs text-indigo-500 font-bold ml-1">(${d.p1_goals})</span></div>
+                                </div>
+                                
+                                <div class="text-indigo-300 font-black text-2xl px-1">🤝</div>
+
+                                <!-- Kompis 2 (med individuella mål) -->
+                                <div onclick="if(window.openScorerModal) window.openScorerModal('${safeP2}')" class="flex-1 bg-slate-50 p-3 rounded-lg border border-slate-200 cursor-pointer hover:border-indigo-400 hover:bg-indigo-50 transition-colors text-left relative">
+                                    <div class="font-bold text-slate-800"><span class="text-xs text-indigo-500 font-bold mr-1">(${d.p2_goals})</span> ${cleanP2}</div>
+                                </div>
+                            </div>
+                            
+                        </div>`;
+                    }).join('');
+
+                    bodyHTML = `
+                    <tr>
+                        <td class="p-0 border-0">
+                            <div class="bg-indigo-50/30 p-4 lg:p-6 rounded-lg">
+                                <div class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between">
+                                    <div>
+                                        <h3 class="font-black text-2xl text-indigo-900 flex items-center gap-2">🤝 Den Dynamiska Duon ${locationLabel}</h3>
+                                        <p class="text-indigo-700/80 mt-2 font-medium">De radarpar som oftast nätat i en och samma match. Parentesen visar spelarens andel av de gemensamma målen.</p>
+                                    </div>
+                                </div>
+                                <div class="flex flex-col">
+                                    ${topHtml}
+                                </div>
+                            </div>
+                        </td>
+                    </tr>`;
+                }
+            } // <-- Stänger events_buddy
+            // ----------------------------------------------------
+            // 🏆 VY: Skytteligan (Per Säsong / Årtionde & Klubb)
+            // ----------------------------------------------------
+            else if (view === 'event_skytteligan') {
+                
+                // 1. Visa de specialbyggda filtren
+                let tsFilters = document.getElementById('topscorer-filters');
+                if (tsFilters) tsFilters.classList.remove('hidden');
+
+                let type = document.getElementById('ts-time-type').value;
+                let timeVal = document.getElementById('ts-time-value').value;
+                let clubFilter = document.getElementById('ts-club-value').value;
+
+                // Fånga Hemma/Borta-filtret direkt från UI:t
+                let locValue = 'all';
+                let globalLocFilter = document.getElementById('event-location-filter');
+                if (globalLocFilter) locValue = globalLocFilter.value;
+
+                let playerStats = {};
+                let ownGoalsFiltered = 0;
+
+                // 2. Dammsug databasen baserat på tid och klubb
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        if (m.Annullerad) return;
+
+                        let matchTime = null;
+                        if (type === 'season') {
+                            matchTime = String(m.Säs || m.Säsnr || '').replace(/\\.0$/, '').trim();
+                        } else {
+                            let y = parseInt(String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim(), 10);
+                            if (!isNaN(y)) matchTime = String(Math.floor(y / 10) * 10);
+                        }
+
+                        if (matchTime !== String(timeVal)) return;
+
+                        let matchGoals = m.Målskyttar || m.goals || m.Goals || [];
+                        let goalsThisMatch = {}; 
+                        
+                        matchGoals.forEach(g => {
+                            let pName = g.skytt || g.skytt_visning;
+                            let pClub = g.lag;
+                            if (!pName || !pClub) return;
+                            
+                            if (clubFilter !== 'ALL' && pClub !== clubFilter) return;
+
+                            // Hemma/Borta-logiken (körs före självmålskollen så KPI:n stämmer exakt)
+                            let isHomeTeam = (pClub === m.Hemmalag);
+                            let isAwayTeam = (pClub === m.Bortalag);
+                            
+                            if (locValue === 'home' && !isHomeTeam) return;
+                            if (locValue === 'away' && !isAwayTeam) return;
+
+                            // Räkna självmål till KPI:n, men exkludera från spelarlistan
+                            if (pName.toLowerCase().includes("självmål")) {
+                                ownGoalsFiltered++;
+                                return;
+                            }
+                            
+                            if (!goalsThisMatch[pName]) goalsThisMatch[pName] = { count: 0, club: pClub };
+                            goalsThisMatch[pName].count++;
+                        });
+
+                        for (let p in goalsThisMatch) {
+                            if (!playerStats[p]) playerStats[p] = { goals: 0, matches: 0, clubs: new Set() };
+                            playerStats[p].goals += goalsThisMatch[p].count;
+                            playerStats[p].matches++;
+                            playerStats[p].clubs.add(goalsThisMatch[p].club);
+                        }
+                    });
+                }
+
+                let sortedPlayers = Object.keys(playerStats).map(p => {
+                    return {
+                        name: p,
+                        goals: playerStats[p].goals,
+                        matches: playerStats[p].matches,
+                        clubs: Array.from(playerStats[p].clubs).join(", ")
+                    };
+                }).sort((a, b) => b.goals - a.goals || a.matches - b.matches);
+
+                let locTitleExt = "";
+                if (locValue === 'home') locTitleExt = " <span class='text-xs bg-emerald-100 text-emerald-800 px-2 py-1 rounded ml-2'>Endast Hemmaplan</span>";
+                if (locValue === 'away') locTitleExt = " <span class='text-xs bg-rose-100 text-rose-800 px-2 py-1 rounded ml-2'>Endast Bortaplan</span>";
+
+                // Summera mål, självmål och unika målskyttar för KPI:n
+                let totalGoalsFiltered = sortedPlayers.reduce((sum, p) => sum + p.goals, 0);
+                let totalScorersFiltered = sortedPlayers.length;
+                let grandTotalGoals = totalGoalsFiltered + ownGoalsFiltered;
+
+                let ownGoalBadge = ownGoalsFiltered > 0
+                    ? `<span class="text-amber-600 font-semibold" title="Totalt inkl. självmål: ${grandTotalGoals.toLocaleString('sv-SE')} st">(+${ownGoalsFiltered.toLocaleString('sv-SE')} självmål)</span>`
+                    : '';
+
+                let kpiHtml = `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Mål i urvalet:</span>
+                        <span class="font-black text-indigo-700">${totalGoalsFiltered.toLocaleString('sv-SE')} st</span>
+                        ${ownGoalBadge}
+                        <span class="text-slate-300">|</span>
+                        <span class="text-slate-500 font-medium">${totalScorersFiltered.toLocaleString('sv-SE')} målskyttar</span>
+                    </div>`;
+
+                // 3. Bygg Tabellen
+                headHTML = `
+                    <tr>
+                        <th colspan="5" class="px-4 py-2.5 bg-slate-50 border-b border-slate-200">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-black text-indigo-900">Skytteligan${locTitleExt}</span>
+                                ${kpiHtml}
+                            </div>
+                        </th>
+                    </tr>
+                    <tr>
+                        <th class="px-4 py-4 font-bold text-slate-500 uppercase tracking-wider text-center w-16">#</th>
+                        <th class="px-4 py-4 font-bold text-slate-500 uppercase tracking-wider text-left">Spelare</th>
+                        <th class="px-4 py-4 font-bold text-slate-500 uppercase tracking-wider text-left">Klubb(ar) under perioden</th>
+                        <th class="px-4 py-4 font-bold text-slate-500 uppercase tracking-wider text-center">Matcher m. mål</th>
+                        <th class="px-4 py-4 font-bold text-slate-500 uppercase tracking-wider text-right">Totalt Mål</th>
+                    </tr>
+                `;
+
+                if (sortedPlayers.length === 0) {
+                    bodyHTML = `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500 font-bold">Inga mål hittades för denna filtrering.</td></tr>`;
+                } else {
+                    bodyHTML = sortedPlayers.map((p, i) => {
+                        let safeName = p.name.replace(/'/g, "\\'");
+                        
+                        // Tvätta namnet från årtal
+                        let cleanName = p.name;
+                        if (typeof window.formatPersonName === 'function') cleanName = window.formatPersonName(p.name);
+                        
+                        // Städa bort eventuella kvarvarande årtal eller tomma parenteser "()"
+                        cleanName = cleanName.replace(/\\s*\\(\\d{4}\\)/g, "").replace(/\\(\\s*\\)/g, "").trim();
+                        let rankClass = i < 3 ? "text-indigo-600 font-black text-xl" : "text-slate-500 font-bold text-lg";
+                        let rowBg = i % 2 === 0 ? "bg-white" : "bg-slate-50/30";
+                        
+                        return `
+                        <tr onclick="openTsModal('${safeName}')" class="${rowBg} hover:bg-indigo-50/60 cursor-pointer transition-colors group border-b border-slate-100 last:border-0">
+                            <td class="px-4 py-3 text-center ${rankClass}">${i + 1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 group-hover:text-indigo-700 whitespace-nowrap">${cleanName}</td>
+                            <td class="px-4 py-3 text-xs text-slate-500 uppercase tracking-wider">${p.clubs}</td>
+                            <td class="px-4 py-3 text-center font-medium text-slate-600">${p.matches}</td>
+                            <td class="px-4 py-3 text-right font-black text-xl text-indigo-600">${p.goals}</td>
+                        </tr>`;
+                    }).join("");
+                }
+            }
+            // ----------------------------------------------------
+            // 🎯 VY: Straffar & Självmål per Klubb
+            // ----------------------------------------------------
+            else if (view === 'team_special_goals') {
+                
+                let decadeFilterEl = document.getElementById('event-decade-filter');
+                let seasonFilterEl = document.getElementById('event-season-filter');
+                
+                let validSasIds = new Set();
+                
+                // 1. Samla alla Säsongs-ID direkt från MATCH_DATA
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        if (m.Annullerad) return;
+                        let sasId = String(m.Säsong || m.Säs || m.sas || '').replace('.0', '').trim();
+                        if (sasId && sasId !== 'nan') validSasIds.add(sasId);
+                    });
+                }
+
+                // 2. Fyll Säsongs-rullistan med snygga namn
+                if (seasonFilterEl && seasonFilterEl.options.length <= 1) {
+                    let sortedIds = Array.from(validSasIds).sort((a, b) => {
+                        let nameA = typeof getSeasonName === 'function' ? getSeasonName(a) : a;
+                        let nameB = typeof getSeasonName === 'function' ? getSeasonName(b) : b;
+                        return String(nameB).localeCompare(String(nameA));
+                    });
+                    
+                    sortedIds.forEach(id => {
+                        let opt = document.createElement('option');
+                        opt.value = id; 
+                        opt.innerHTML = typeof getSeasonName === 'function' ? getSeasonName(id) : id;
+                        seasonFilterEl.appendChild(opt);
+                    });
+                }
+                if (seasonFilterEl) seasonFilterEl.classList.remove('hidden');
+
+                // 3. UI-Lås 
+                let seasonVal = seasonFilterEl ? String(seasonFilterEl.value) : 'ALLA';
+                let decadeStr = decadeFilterEl ? String(decadeFilterEl.value).toUpperCase() : 'ALL';
+                
+                if (seasonFilterEl && decadeFilterEl) {
+                    if (seasonVal !== 'ALL' && seasonVal !== 'ALLA') {
+                        decadeFilterEl.disabled = true;
+                        decadeFilterEl.classList.add('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+                        decadeFilterEl.options[0].text = "-- Årtionde låst --";
+                    } else {
+                        decadeFilterEl.disabled = false;
+                        decadeFilterEl.classList.remove('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+                        decadeFilterEl.options[0].text = "-- Alla Årtionden --";
+                    }
+                }
+
+                let decadeVal = (decadeStr !== 'ALL' && decadeStr !== 'ALLA' && decadeStr !== '') ? parseInt(decadeStr.replace(/\\D/g, ''), 10) : null;
+                if (isNaN(decadeVal)) decadeVal = null;
+
+                // Läs globalt Hemma/Borta-filter (skiftlägesokänsligt)
+                let locEl = document.getElementById('event-location-filter');
+                let locFilter = locEl ? String(locEl.value).toLowerCase().trim() : 'all';
+                let includeHome = (locFilter !== 'away');
+                let includeAway = (locFilter !== 'home');
+
+                let teamStats = {};
+                let debugMalskyttarFound = 0;
+
+                // 4. Scanna MATCH_DATA och dess inbäddade "Målskyttar"
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        if (m.Annullerad) return;
+                        
+                        let sasId = String(m.Säsong || m.Säs || m.sas || '').replace('.0', '').trim();
+                        if (!sasId || sasId === 'nan') return;
+
+                        // Tidsfiltrering
+                        if (seasonVal !== 'ALL' && seasonVal !== 'ALLA') {
+                            if (sasId !== seasonVal) return;
+                        } else if (decadeVal !== null) {
+                            let sName = typeof getSeasonName === 'function' ? getSeasonName(sasId) : sasId;
+                            let yearMatch = String(sName).match(/\\d{4}/);
+                            if (!yearMatch) return;
+                            let matchDecade = Math.floor(parseInt(yearMatch[0], 10) / 10) * 10;
+                            if (matchDecade !== decadeVal) return;
+                        }
+
+                        let matchGoals = m.Målskyttar || m.Malskyttar || [];
+                        if (!Array.isArray(matchGoals) || matchGoals.length === 0) return;
+                        
+                        debugMalskyttarFound += matchGoals.length;
+
+                        // Nuvarande (alias-tvättat) namn används för visning och gruppering
+                        let hTeam = String(m.Hemmalag || m.Hemmalag_Org || "").trim();
+                        let bTeam = String(m.Bortalag || m.Bortalag_Org || "").trim();
+                        // Dåvarande namn sparas enbart för matchning mot g.lag
+                        let hOrg = String(m.Hemmalag_Org || "").trim();
+                        let bOrg = String(m.Bortalag_Org || "").trim();
+
+                        matchGoals.forEach(g => {
+                            let rawName = String(g.skytt || '').toLowerCase();
+                            let note = String(g.not || '').toLowerCase();
+                            let rawClub = String(g.lag || hTeam).trim();
+                            
+                            if (!rawClub) return;
+
+                            let isOwnGoal = rawName.includes("självmål");
+                            let isPenalty = note.includes("straff") || rawName.includes("straff");
+                            
+                            if (!isOwnGoal && !isPenalty) return;
+
+                            let clubIsHome = (rawClub === hTeam || (hOrg && rawClub === hOrg) || g.isHome === true);
+                            let clubIsAway = (rawClub === bTeam || (bOrg && rawClub === bOrg) || g.isHome === false);
+
+                            // Mappa alltid till nuvarande lagnamn (hTeam/bTeam) i tabellen
+                            let club = clubIsHome ? hTeam : (clubIsAway ? bTeam : rawClub);
+                            let opponent = clubIsHome ? bTeam : (clubIsAway ? hTeam : "Okänd");
+                            if (opponent === club || !opponent) opponent = "Okänd";
+
+                            let countForClub = (clubIsHome && includeHome) || (clubIsAway && includeAway);
+                            let countForOpp  = (clubIsHome && includeAway) || (clubIsAway && includeHome);
+
+                            if (countForClub && !teamStats[club]) {
+                                teamStats[club] = { straffTillgodo: 0, straffDrabbad: 0, sjalvTillgodo: 0, sjalvDrabbad: 0 };
+                            }
+                            if (countForOpp && opponent !== "Okänd" && !teamStats[opponent]) {
+                                teamStats[opponent] = { straffTillgodo: 0, straffDrabbad: 0, sjalvTillgodo: 0, sjalvDrabbad: 0 };
+                            }
+
+                            if (isPenalty) {
+                                if (countForClub) teamStats[club].straffTillgodo++;
+                                if (countForOpp && opponent !== "Okänd") teamStats[opponent].straffDrabbad++;
+                            }
+                            if (isOwnGoal) {
+                                if (countForClub) teamStats[club].sjalvTillgodo++;
+                                if (countForOpp && opponent !== "Okänd") teamStats[opponent].sjalvDrabbad++;
+                            }
+                        });
+                    });
+                }
+
+                // ==========================================
+                // 5. INTERAKTIV SORTERING
+                // ==========================================
+                if (!window.teamSpecialSort) window.teamSpecialSort = 'totalEvents';
+                if (!window.teamSpecialSortDir) window.teamSpecialSortDir = 'desc';
+
+                window.sortTeamSpecials = function(key) {
+                    if (window.teamSpecialSort === key) {
+                        window.teamSpecialSortDir = window.teamSpecialSortDir === 'desc' ? 'asc' : 'desc';
+                    } else {
+                        window.teamSpecialSort = key;
+                        window.teamSpecialSortDir = 'desc';
+                    }
+                    if (typeof renderEventRecords === 'function') renderEventRecords();
+                };
+
+                let sortedList = Object.keys(teamStats).map(k => {
+                    let data = teamStats[k];
+                    let totalEvents = data.straffTillgodo + data.straffDrabbad + data.sjalvTillgodo + data.sjalvDrabbad; 
+                    return { club: k, totalEvents: totalEvents, ...data };
+                }).filter(item => item.totalEvents > 0);
+
+                sortedList.sort((a, b) => {
+                    let valA = a[window.teamSpecialSort];
+                    let valB = b[window.teamSpecialSort];
+                    let modifier = window.teamSpecialSortDir === 'desc' ? -1 : 1;
+                    if (typeof valA === 'string') return valA.localeCompare(valB) * modifier;
+                    return (valA - valB) * modifier;
+                });
+
+                const getIcon = (key) => window.teamSpecialSort === key ? (window.teamSpecialSortDir === 'desc' ? ' ↓' : ' ↑') : '';
+
+                // --- NYTT: RÄKNA UT KPI:ER FÖR HELA TABELLEN ---
+                let totalStraffVunna = 0, totalStraffEmot = 0, totalSjalvTillgodo = 0, totalSjalvDrabbad = 0;
+                sortedList.forEach(item => {
+                    totalStraffVunna += item.straffTillgodo;
+                    totalStraffEmot += item.straffDrabbad;
+                    totalSjalvTillgodo += item.sjalvTillgodo;
+                    totalSjalvDrabbad += item.sjalvDrabbad;
+                });
+
+                headHTML = `
+                    <!-- KPI-SEKTIONEN -->
+                    <tr>
+                        <td colspan="5" class="p-4 bg-slate-100 border-b-4 border-white">
+                            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                                <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3 shadow-sm flex flex-col justify-center items-center text-center">
+                                    <span class="text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-1">Totalt Straffar Vunna</span>
+                                    <span class="text-3xl font-black text-emerald-900">${totalStraffVunna} <span class="text-lg">🎯</span></span>
+                                </div>
+                                <div class="bg-rose-50 border border-rose-200 rounded-xl p-3 shadow-sm flex flex-col justify-center items-center text-center">
+                                    <span class="text-[10px] font-black text-rose-600 uppercase tracking-widest mb-1">Totalt Straffar Emot</span>
+                                    <span class="text-3xl font-black text-rose-900">${totalStraffEmot} <span class="text-lg">⚠️</span></span>
+                                </div>
+                                <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3 shadow-sm flex flex-col justify-center items-center text-center">
+                                    <span class="text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-1">Totalt Självmål Tillgodo</span>
+                                    <span class="text-3xl font-black text-emerald-900">${totalSjalvTillgodo} <span class="text-lg">🎁</span></span>
+                                </div>
+                                <div class="bg-rose-50 border border-rose-200 rounded-xl p-3 shadow-sm flex flex-col justify-center items-center text-center">
+                                    <span class="text-[10px] font-black text-rose-600 uppercase tracking-widest mb-1">Totalt Självmål Drabbad</span>
+                                    <span class="text-3xl font-black text-rose-900">${totalSjalvDrabbad} <span class="text-lg">🤦‍♂️</span></span>
+                                </div>
+                            </div>
+                        </td>
+                    </tr>
+                    <!-- DE SORTERBARA RUBRIKERNA -->
+                    <tr>
+                        <th onclick="sortTeamSpecials('club')" class="cursor-pointer hover:bg-indigo-100 px-4 py-4 bg-slate-50 border-b border-slate-200 text-left font-black text-indigo-900 tracking-wide rounded-tl-lg transition-colors">Lag${getIcon('club')}</th>
+                        <th onclick="sortTeamSpecials('straffTillgodo')" class="cursor-pointer hover:bg-emerald-100 px-4 py-4 bg-emerald-50 border-b border-emerald-200 text-center font-black text-emerald-900 tracking-wide border-l border-white transition-colors">Straff (Vunna) 🎯${getIcon('straffTillgodo')}</th>
+                        <th onclick="sortTeamSpecials('straffDrabbad')" class="cursor-pointer hover:bg-rose-100 px-4 py-4 bg-rose-50 border-b border-rose-200 text-center font-black text-rose-900 tracking-wide border-r border-white transition-colors">Straff (Emot) ⚠️${getIcon('straffDrabbad')}</th>
+                        <th onclick="sortTeamSpecials('sjalvTillgodo')" class="cursor-pointer hover:bg-emerald-100 px-4 py-4 bg-emerald-50 border-b border-emerald-200 text-center font-black text-emerald-900 tracking-wide border-l border-white transition-colors">Självmål (Tillgodo) 🎁${getIcon('sjalvTillgodo')}</th>
+                        <th onclick="sortTeamSpecials('sjalvDrabbad')" class="cursor-pointer hover:bg-rose-100 px-4 py-4 bg-rose-50 border-b border-rose-200 text-center font-black text-rose-900 tracking-wide rounded-tr-lg transition-colors">Självmål (Drabbad) 🤦‍♂️${getIcon('sjalvDrabbad')}</th>
+                    </tr>
+                `;
+
+                if (sortedList.length === 0) {
+                    bodyHTML = `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500 font-bold">
+                        Inga straffar eller självmål hittades för detta val.<br>
+                        <span class="text-xs text-slate-400">Genomsökte 'Målskyttar'-fältet, totalt ${debugMalskyttarFound} mål hittades inbäddade.</span>
+                    </td></tr>`;
+                } else {
+                    bodyHTML = sortedList.map((item, index) => {
+                        let rowClass = index % 2 === 0 ? "bg-white" : "bg-slate-50";
+                        return `
+                        <tr class="${rowClass} border-b border-slate-100 hover:bg-slate-100 transition-colors">
+                            <td class="px-4 py-3 font-bold text-slate-800 text-lg">${item.club}</td>
+                            <td class="px-4 py-3 text-center font-black text-emerald-600 text-lg bg-emerald-50/30 border-l border-white">${item.straffTillgodo > 0 ? item.straffTillgodo : '<span class="text-slate-300">-</span>'}</td>
+                            <td class="px-4 py-3 text-center font-black text-rose-500 text-lg bg-rose-50/30 border-r border-white">${item.straffDrabbad > 0 ? item.straffDrabbad : '<span class="text-slate-300">-</span>'}</td>
+                            <td class="px-4 py-3 text-center font-black text-emerald-600 text-lg bg-emerald-50/30 border-l border-white">${item.sjalvTillgodo > 0 ? item.sjalvTillgodo : '<span class="text-slate-300">-</span>'}</td>
+                            <td class="px-4 py-3 text-center font-black text-rose-500 text-lg bg-rose-50/30">${item.sjalvDrabbad > 0 ? item.sjalvDrabbad : '<span class="text-slate-300">-</span>'}</td>
+                        </tr>`;
+                    }).join('');
+                }
+            // ----------------------------------------------------
+                // 🟥 VY: Utvisningar per Klubb (Drabbad / Tillgodo)
+            // ----------------------------------------------------
+            } else if (view === 'team_redcards') {
+                
+                let decadeFilterEl = document.getElementById('event-decade-filter');
+                let seasonFilterEl = document.getElementById('event-season-filter');
+                
+                let validSasIds = new Set();
+                
+                // 1. Samla alla Säsongs-ID direkt från MATCH_DATA
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        if (m.Annullerad && !window.forceIncludeAnnulled) return;
+                        let sasId = String(m.Säsong || m.Säs || m.sas || '').replace('.0', '').trim();
+                        if (sasId && sasId !== 'nan') validSasIds.add(sasId);
+                    });
+                }
+
+                // 2. Fyll Säsongs-rullistan med snygga namn
+                if (seasonFilterEl && seasonFilterEl.options.length <= 1) {
+                    let sortedIds = Array.from(validSasIds).sort((a, b) => {
+                        let nameA = typeof getSeasonName === 'function' ? getSeasonName(a) : a;
+                        let nameB = typeof getSeasonName === 'function' ? getSeasonName(b) : b;
+                        return String(nameB).localeCompare(String(nameA));
+                    });
+                    
+                    sortedIds.forEach(id => {
+                        let opt = document.createElement('option');
+                        opt.value = id; 
+                        opt.innerHTML = typeof getSeasonName === 'function' ? getSeasonName(id) : id;
+                        seasonFilterEl.appendChild(opt);
+                    });
+                }
+                if (seasonFilterEl) seasonFilterEl.classList.remove('hidden');
+
+                // 3. UI-Lås (exakt som i team_special_goals)
+                let seasonVal = seasonFilterEl ? String(seasonFilterEl.value) : 'ALLA';
+                let decadeStr = decadeFilterEl ? String(decadeFilterEl.value).toUpperCase() : 'ALL';
+                
+                if (seasonFilterEl && decadeFilterEl) {
+                    if (seasonVal !== 'ALL' && seasonVal !== 'ALLA') {
+                        decadeFilterEl.disabled = true;
+                        decadeFilterEl.classList.add('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+                        decadeFilterEl.options[0].text = "-- Årtionde låst --";
+                    } else {
+                        decadeFilterEl.disabled = false;
+                        decadeFilterEl.classList.remove('opacity-50', 'cursor-not-allowed', 'bg-slate-200');
+                        decadeFilterEl.options[0].text = "-- Alla Årtionden --";
+                    }
+                }
+
+                let decadeVal = (decadeStr !== 'ALL' && decadeStr !== 'ALLA' && decadeStr !== '') ? parseInt(decadeStr.replace(/\\D/g, ''), 10) : null;
+                if (isNaN(decadeVal)) decadeVal = null;
+
+                let teamStats = {};
+                let kpiMatches = 0;
+                let kpiTotalUtv = 0;
+                let kpiHemmaUtv = 0;
+                let kpiBortaUtv = 0;
+
+                const initTeam = (t) => {
+                    if (!t || t === 'Okänd') return;
+                    if (!teamStats[t]) {
+                        teamStats[t] = { matcher: 0, utvDrabbad: 0, utvTillgodo: 0 };
+                    }
+                };
+
+                // 4. Scanna MATCH_DATA efter utvisningar (stödjer både array-format och sifferkolumner)
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(m => {
+                        if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                        
+                        let sasId = String(m.Säsong || m.Säs || m.sas || '').replace('.0', '').trim();
+                        if (!sasId || sasId === 'nan') return;
+
+                        // Tidsfiltrering
+                        if (seasonVal !== 'ALL' && seasonVal !== 'ALLA') {
+                            if (sasId !== seasonVal) return;
+                        } else if (decadeVal !== null) {
+                            let sName = typeof getSeasonName === 'function' ? getSeasonName(sasId) : sasId;
+                            let yearMatch = String(sName).match(/\\d{4}/);
+                            if (!yearMatch) return;
+                            let matchDecade = Math.floor(parseInt(yearMatch[0], 10) / 10) * 10;
+                            if (matchDecade !== decadeVal) return;
+                        }
+
+                        // Läs globalt Hemma/Borta-filter (skiftlägesokänsligt)
+                        let locEl = document.getElementById('event-location-filter');
+                        let locFilter = locEl ? String(locEl.value).toLowerCase().trim() : 'all';
+                        let includeHome = (locFilter !== 'away');
+                        let includeAway = (locFilter !== 'home');
+
+                        // Nuvarande (alias-tvättat) namn används för visning och gruppering
+                        let hTeam = String(m.Hemmalag || m.Hemmalag_Org || "").trim();
+                        let bTeam = String(m.Bortalag || m.Bortalag_Org || "").trim();
+                        if (!hTeam || !bTeam) return;
+
+                        // Spara ev. dåvarande namn enbart för matchning mot u.Klubb
+                        let hOrg = String(m.Hemmalag_Org || "").trim();
+                        let bOrg = String(m.Bortalag_Org || "").trim();
+
+                        initTeam(hTeam);
+                        initTeam(bTeam);
+
+                        if (includeHome) teamStats[hTeam].matcher++;
+                        if (includeAway) teamStats[bTeam].matcher++;
+                        kpiMatches++;
+
+                        const applyRedCard = (isHomeOffender, count) => {
+                            if (count <= 0) return;
+                            if (isHomeOffender) {
+                                // Hemmalaget drabbas, bortalaget får tillgodo
+                                if (includeHome) {
+                                    teamStats[hTeam].utvDrabbad += count;
+                                    kpiHemmaUtv += count;
+                                    kpiTotalUtv += count;
+                                }
+                                if (includeAway) {
+                                    teamStats[bTeam].utvTillgodo += count;
+                                }
+                            } else {
+                                // Bortalaget drabbas, hemmalaget får tillgodo
+                                if (includeAway) {
+                                    teamStats[bTeam].utvDrabbad += count;
+                                    kpiBortaUtv += count;
+                                    kpiTotalUtv += count;
+                                }
+                                if (includeHome) {
+                                    teamStats[hTeam].utvTillgodo += count;
+                                }
+                            }
+                        };
+
+                        const redCards = m.Utvisningar || m.utvisningar || m.RödaKort || m.Utvisade;
+                        if (Array.isArray(redCards)) {
+                            redCards.forEach(u => {
+                                let uTeam = String(u.lag || u.Lag || u.klubb || u.Klubb || u.team || "").trim();
+                                let isHome = (uTeam === hTeam || (hOrg && uTeam === hOrg) || u.isHome === true);
+                                let isAway = (uTeam === bTeam || (bOrg && uTeam === bOrg) || u.isHome === false);
+
+                                if (isHome) applyRedCard(true, 1);
+                                else if (isAway) applyRedCard(false, 1);
+                            });
+                        } else {
+                            // Fallback om utvisningar ligger som sifferkolumner
+                            let hUtv = parseInt(m.Utv_H ?? m.H_Utv ?? m.HU ?? m.Hemmalag_Utv ?? 0, 10) || 0;
+                            let bUtv = parseInt(m.Utv_B ?? m.B_Utv ?? m.BU ?? m.Bortalag_Utv ?? 0, 10) || 0;
+                            applyRedCard(true, hUtv);
+                            applyRedCard(false, bUtv);
+                        }
+                    });
+                }
+
+                // 5. Interaktiv sortering
+                if (!window.teamRedCardSort) window.teamRedCardSort = 'utvDrabbad';
+                if (!window.teamRedCardSortDir) window.teamRedCardSortDir = 'desc';
+
+                window.sortTeamRedCards = function(key) {
+                    if (window.teamRedCardSort === key) {
+                        window.teamRedCardSortDir = window.teamRedCardSortDir === 'desc' ? 'asc' : 'desc';
+                    } else {
+                        window.teamRedCardSort = key;
+                        window.teamRedCardSortDir = 'desc';
+                    }
+                    if (typeof renderEventRecords === 'function') renderEventRecords();
+                };
+
+                let sortedList = Object.keys(teamStats).map(k => {
+                    let d = teamStats[k];
+                    return {
+                        club: k,
+                        matcher: d.matcher,
+                        utvDrabbad: d.utvDrabbad,
+                        utvTillgodo: d.utvTillgodo,
+                        netto: d.utvTillgodo - d.utvDrabbad,
+                        totalEvents: d.utvDrabbad + d.utvTillgodo
+                    };
+                }).filter(item => item.totalEvents > 0);
+
+                sortedList.sort((a, b) => {
+                    let valA = a[window.teamRedCardSort];
+                    let valB = b[window.teamRedCardSort];
+                    let modifier = window.teamRedCardSortDir === 'desc' ? -1 : 1;
+                    if (typeof valA === 'string') return valA.localeCompare(valB) * modifier;
+                    if (valA !== valB) return (valA - valB) * modifier;
+                    return b.utvDrabbad - a.utvDrabbad;
+                });
+
+                const getIcon = (key) => window.teamRedCardSort === key ? (window.teamRedCardSortDir === 'desc' ? ' ↓' : ' ↑') : '';
+
+                // KPI-rad (kompakt pill-stil)
+                let kpiHemmaPct = kpiTotalUtv > 0 ? Math.round((kpiHemmaUtv / kpiTotalUtv) * 100) : 0;
+                let kpiPerMatch = kpiMatches > 0 ? (kpiTotalUtv / kpiMatches).toFixed(2).replace('.', ',') : '0,00';
+
+                let kpiHtml = `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Utvisningar:</span>
+                        <span class="font-black text-rose-700">${kpiTotalUtv.toLocaleString('sv-SE')} st</span>
+                        <span class="text-slate-300">|</span>
+                        <span><span class="font-bold text-emerald-600">H:</span> ${kpiHemmaUtv.toLocaleString('sv-SE')} (${kpiHemmaPct}%)</span>
+                        <span><span class="font-bold text-indigo-600">B:</span> ${kpiBortaUtv.toLocaleString('sv-SE')}</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="font-mono text-slate-600">${kpiPerMatch} / match</span>
+                    </div>`;
+
+                headHTML = `
+                    <tr>
+                        <th colspan="5" class="px-4 py-2.5 bg-slate-50 border-b border-slate-200">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-black text-slate-800">🟥 Utvisningar per lag</span>
+                                ${kpiHtml}
+                            </div>
+                        </th>
+                    </tr>
+                    <tr>
+                        <th onclick="sortTeamRedCards('club')" class="cursor-pointer hover:bg-indigo-100 px-4 py-3.5 bg-slate-50 border-b border-slate-200 text-left font-black text-indigo-900 tracking-wide transition-colors">Lag${getIcon('club')}</th>
+                        <th onclick="sortTeamRedCards('matcher')" class="cursor-pointer hover:bg-slate-200 px-4 py-3.5 bg-slate-50 border-b border-slate-200 text-center font-bold text-slate-600 transition-colors">Matcher${getIcon('matcher')}</th>
+                        <th onclick="sortTeamRedCards('utvDrabbad')" class="cursor-pointer hover:bg-rose-100 px-4 py-3.5 bg-rose-50 border-b border-rose-200 text-center font-black text-rose-900 tracking-wide border-l border-white transition-colors">Drabbad (Egna röda) 🟥${getIcon('utvDrabbad')}</th>
+                        <th onclick="sortTeamRedCards('utvTillgodo')" class="cursor-pointer hover:bg-emerald-100 px-4 py-3.5 bg-emerald-50 border-b border-emerald-200 text-center font-black text-emerald-900 tracking-wide border-l border-white transition-colors">Tillgodo (Motst. röda) 🟢${getIcon('utvTillgodo')}</th>
+                        <th onclick="sortTeamRedCards('netto')" class="cursor-pointer hover:bg-slate-200 px-4 py-3.5 bg-slate-50 border-b border-slate-200 text-center font-black text-slate-800 tracking-wide border-l border-white transition-colors">Netto ⚖️${getIcon('netto')}</th>
+                    </tr>
+                `;
+
+                if (sortedList.length === 0) {
+                    bodyHTML = `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500 font-bold">
+                        Inga utvisningar hittades för valt urval.
+                    </td></tr>`;
+                } else {
+                    bodyHTML = sortedList.map((item, index) => {
+                        let rowClass = index % 2 === 0 ? "bg-white" : "bg-slate-50";
+                        let nettoText = item.netto > 0 ? `+${item.netto}` : `${item.netto}`;
+                        let nettoClass = item.netto > 0 ? "text-emerald-600" : (item.netto < 0 ? "text-rose-600" : "text-slate-400");
+
+                        return `
+                        <tr class="${rowClass} border-b border-slate-100 hover:bg-slate-100 transition-colors">
+                            <td class="px-4 py-3 font-bold text-slate-800 text-base">${item.club}</td>
+                            <td class="px-4 py-3 text-center text-slate-600 font-medium">${item.matcher}</td>
+                            <td class="px-4 py-3 text-center font-black text-rose-600 text-lg bg-rose-50/30 border-l border-white">${item.utvDrabbad > 0 ? item.utvDrabbad : '<span class="text-slate-300">-</span>'}</td>
+                            <td class="px-4 py-3 text-center font-black text-emerald-600 text-lg bg-emerald-50/30 border-l border-white">${item.utvTillgodo > 0 ? item.utvTillgodo : '<span class="text-slate-300">-</span>'}</td>
+                            <td class="px-4 py-3 text-center font-black text-base ${nettoClass} border-l border-white">${nettoText}</td>
+                        </tr>`;
+                    }).join('');
+                }
+
+            // ==========================================
+    // ⚖️ DOMARE: STRAFFMÅL (HEMMA / BORTA) - Fristående & Skottsäker
+    // ==========================================
+    } else if (view === 'referee_penalties') {
+                const selDecade = decadeFilter ? String(decadeFilter.value).trim() : 'all';
+                const selSeason = seasonFilterEl ? String(seasonFilterEl.value).trim() : 'all';
+                const isAllSeason = !selSeason || selSeason.toLowerCase() === 'all' || selSeason.toLowerCase() === 'alla';
+                const isAllDecade = !selDecade || selDecade.toLowerCase() === 'all' || selDecade.toLowerCase() === 'alla';
+
+                const refStats = {};
+
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+
+                    // 1. Säsongs- & Decenniumfilter (Skiftlägesokänsligt)
+                    let checkYear = String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim();
+                    let checkSas = String(m.Säs || '').trim();
+                    let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear, 10) + 1).toString().slice(2) : "";
+                    let yearNum = parseInt(checkYear.substring(0, 4), 10);
+
+                    if (!isAllSeason) {
+                        if (checkYear !== selSeason && checkSas !== selSeason && checkHybrid !== selSeason) return;
+                    }
+                    if (!isAllDecade) {
+                        let decStart = parseInt(selDecade, 10);
+                        if (!isNaN(decStart) && (isNaN(yearNum) || yearNum < decStart || yearNum > decStart + 9)) return;
+                    }
+
+                    // 2. Hämta domare (exakt som i renderGkRef)
+                    let rawRef = m.Domare ? String(m.Domare).trim() : "";
+                    if (!rawRef || rawRef.toLowerCase() === "okänd" || rawRef === "-" || rawRef === "nan") return;
+
+                    if (!refStats[rawRef]) {
+                        refStats[rawRef] = {
+                            rawName: rawRef,
+                            matcher: 0,
+                            totStraff: 0,
+                            hemmaStraff: 0,
+                            bortaStraff: 0,
+                            sasonger: new Set()
+                        };
+                    }
+
+                    refStats[rawRef].matcher += 1;
+                    if (!isNaN(yearNum)) refStats[rawRef].sasonger.add(yearNum);
+
+                    // 3. Leta straffmål i matchens Målskyttar-array
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (Array.isArray(goals)) {
+                        let hTeam = String(m.Hemmalag || "").trim();
+                        let bTeam = String(m.Bortalag || "").trim();
+                        let hOrg  = String(m.Hemmalag_Org || "").trim();
+                        let bOrg  = String(m.Bortalag_Org || "").trim();
+
+                        goals.forEach(g => {
+                            let rawGoalStr = JSON.stringify(g).toLowerCase();
+                            if (rawGoalStr.includes("straff")) {
+                                refStats[rawRef].totStraff += 1;
+                                let gTeam = String(g.lag || g.Lag || g.klubb || g.Klubb || g.team || "").trim();
+
+                                if (gTeam === hTeam || (hOrg && gTeam === hOrg) || g.isHome === true) {
+                                    refStats[rawRef].hemmaStraff += 1;
+                                } else if (gTeam === bTeam || (bOrg && gTeam === bOrg) || g.isHome === false) {
+                                    refStats[rawRef].bortaStraff += 1;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                const sortedRefs = Object.values(refStats)
+                    .filter(r => r.totStraff > 0)
+                    .sort((a, b) => b.totStraff - a.totStraff || (b.totStraff / b.matcher) - (a.totStraff / a.matcher));
+
+                // Summera KPI för hela urvalet
+                const allRefVals = Object.values(refStats);
+                const kpiMatcher = allRefVals.reduce((acc, r) => acc + r.matcher, 0);
+                const kpiTotStraff = allRefVals.reduce((acc, r) => acc + r.totStraff, 0);
+                const kpiHemmaStraff = allRefVals.reduce((acc, r) => acc + r.hemmaStraff, 0);
+                const kpiBortaStraff = allRefVals.reduce((acc, r) => acc + r.bortaStraff, 0);
+                const kpiHemmaPct = kpiTotStraff > 0 ? Math.round((kpiHemmaStraff / kpiTotStraff) * 100) : 0;
+                const kpiPerMatch = kpiMatcher > 0 ? (kpiTotStraff / kpiMatcher).toFixed(2) : '0.00';
+
+                const kpiHtml = `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Straffmål:</span>
+                        <span class="font-black text-slate-900">${kpiTotStraff.toLocaleString('sv-SE')} st</span>
+                        <span class="text-slate-300">|</span>
+                        <span><span class="font-bold text-emerald-600">H:</span> ${kpiHemmaStraff.toLocaleString('sv-SE')} (${kpiHemmaPct}%)</span>
+                        <span><span class="font-bold text-indigo-600">B:</span> ${kpiBortaStraff.toLocaleString('sv-SE')}</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="font-mono text-slate-600">${kpiPerMatch} / match</span>
+                    </div>`;
+
+                headHTML = `
+                    <tr>
+                        <th colspan="9" class="px-4 py-2.5 bg-slate-50 border-b border-slate-200">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-black text-slate-800">⚖️ Domare: Straffmål</span>
+                                ${kpiHtml}
+                            </div>
+                        </th>
+                    </tr>
+                    <tr class="bg-slate-50 text-slate-700 border-b border-slate-200">
+                        <th class="px-4 py-3 w-12 text-center">#</th>
+                        <th class="px-4 py-3 text-left">Domare</th>
+                        <th class="px-4 py-3 text-center">Säsonger</th>
+                        <th class="px-4 py-3 text-center">Dömda matcher</th>
+                        <th class="px-4 py-3 text-center font-bold text-slate-800 bg-slate-100/80">Straffmål Tot</th>
+                        <th class="px-4 py-3 text-center text-emerald-700">Hemma</th>
+                        <th class="px-4 py-3 text-center text-indigo-700">Borta</th>
+                        <th class="px-4 py-3 text-center">Hemma-%</th>
+                        <th class="px-4 py-3 text-center">Straff / Match</th>
+                    </tr>
+                `;
+
+                if (sortedRefs.length === 0) {
+                    bodyHTML = `<tr><td colspan="9" class="px-4 py-8 text-center text-slate-500 font-bold">
+                        Ingen domar- eller straffdata hittades för valt urval.
+                    </td></tr>`;
+                } else {
+                    bodyHTML = sortedRefs.map((r, idx) => {
+                        let rowClass = idx % 2 === 0 ? "bg-white" : "bg-slate-50";
+                        let hemmaPct = Math.round((r.hemmaStraff / r.totStraff) * 100);
+                        let perMatch = (r.totStraff / r.matcher).toFixed(2);
+                        let pctClass = hemmaPct >= 65 ? 'text-emerald-700 font-bold' : (hemmaPct <= 35 ? 'text-indigo-700 font-bold' : 'text-slate-600');
+                        let displayName = typeof window.formatPersonName === 'function' ? window.formatPersonName(r.rawName) : r.rawName.replace(/\\s\\d+$/, '').trim();
+
+                        return `
+                        <tr class="${rowClass} border-b border-slate-100 hover:bg-slate-100 transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400">${idx + 1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 hover:text-blue-600 hover:underline cursor-pointer transition-colors"
+                                title="Klicka för att se domarprofil"
+                                onclick="if(typeof openPersonModal === 'function') openPersonModal('${r.rawName.replace(/'/g, "\\'")}', 'ref')">
+                                ${displayName}
+                            </td>
+                            <td class="px-4 py-3 text-center text-slate-500">${r.sasonger.size}</td>
+                            <td class="px-4 py-3 text-center text-slate-600">${r.matcher}</td>
+                            <td class="px-4 py-3 text-center font-black text-slate-900 bg-slate-100/60">${r.totStraff}</td>
+                            <td class="px-4 py-3 text-center font-bold text-emerald-600">${r.hemmaStraff}</td>
+                            <td class="px-4 py-3 text-center font-bold text-indigo-600">${r.bortaStraff}</td>
+                            <td class="px-4 py-3 text-center ${pctClass}">${hemmaPct}%</td>
+                            <td class="px-4 py-3 text-center font-mono text-xs text-slate-700">${perMatch}</td>
+                        </tr>`;
+                    }).join('');
+                }
+            } else if (view === 'referee_redcards') {
+                const selDecade = decadeFilter ? String(decadeFilter.value).trim() : 'all';
+                const selSeason = seasonFilterEl ? String(seasonFilterEl.value).trim() : 'all';
+                const isAllSeason = !selSeason || selSeason.toLowerCase() === 'all' || selSeason.toLowerCase() === 'alla';
+                const isAllDecade = !selDecade || selDecade.toLowerCase() === 'all' || selDecade.toLowerCase() === 'alla';
+
+                const refStats = {};
+
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+
+                    // 1. Säsongs- & Decenniumfilter
+                    let checkYear = String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim();
+                    let checkSas = String(m.Säs || '').trim();
+                    let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear, 10) + 1).toString().slice(2) : "";
+                    let yearNum = parseInt(checkYear.substring(0, 4), 10);
+
+                    if (!isAllSeason) {
+                        if (checkYear !== selSeason && checkSas !== selSeason && checkHybrid !== selSeason) return;
+                    }
+                    if (!isAllDecade) {
+                        let decStart = parseInt(selDecade, 10);
+                        if (!isNaN(decStart) && (isNaN(yearNum) || yearNum < decStart || yearNum > decStart + 9)) return;
+                    }
+
+                    // 2. Hämta domare
+                    let rawRef = m.Domare ? String(m.Domare).trim() : "";
+                    if (!rawRef || rawRef.toLowerCase() === "okänd" || rawRef === "-" || rawRef.toLowerCase() === "nan") return;
+
+                    if (!refStats[rawRef]) {
+                        refStats[rawRef] = {
+                            rawName: rawRef,
+                            matcher: 0,
+                            totUtv: 0,
+                            hemmaUtv: 0,
+                            bortaUtv: 0,
+                            sasonger: new Set()
+                        };
+                    }
+
+                    refStats[rawRef].matcher += 1;
+                    if (!isNaN(yearNum)) refStats[rawRef].sasonger.add(yearNum);
+
+                    // 3. Räkna utvisningar (hanterar både array-format och separata hemma/borta-kolumner)
+                    const redCards = m.Utvisningar || m.utvisningar || m.RödaKort || m.Utvisade;
+                    if (Array.isArray(redCards)) {
+                        let hTeam = String(m.Hemmalag || "").trim();
+                        let bTeam = String(m.Bortalag || "").trim();
+
+                        redCards.forEach(u => {
+                            refStats[rawRef].totUtv += 1;
+                            let uTeam = String(u.lag || u.Lag || u.klubb || u.Klubb || u.team || "").trim();
+                            if (uTeam === hTeam || u.isHome === true) {
+                                refStats[rawRef].hemmaUtv += 1;
+                            } else if (uTeam === bTeam || u.isHome === false) {
+                                refStats[rawRef].bortaUtv += 1;
+                            }
+                        });
+                    } else {
+                        // Fallback om utvisningar ligger som sifferkolumner i MATCH_DATA
+                        let hUtv = parseInt(m.Utv_H ?? m.H_Utv ?? m.HU ?? m.Hemmalag_Utv ?? 0, 10) || 0;
+                        let bUtv = parseInt(m.Utv_B ?? m.B_Utv ?? m.BU ?? m.Bortalag_Utv ?? 0, 10) || 0;
+                        if (hUtv > 0 || bUtv > 0) {
+                            refStats[rawRef].hemmaUtv += hUtv;
+                            refStats[rawRef].bortaUtv += bUtv;
+                            refStats[rawRef].totUtv += (hUtv + bUtv);
+                        }
+                    }
+                });
+
+                const sortedRefs = Object.values(refStats)
+                    .filter(r => r.totUtv > 0)
+                    .sort((a, b) => b.totUtv - a.totUtv || (b.totUtv / b.matcher) - (a.totUtv / a.matcher));
+
+                // Summera KPI för hela urvalet
+                const allRefVals = Object.values(refStats);
+                const kpiMatcher = allRefVals.reduce((acc, r) => acc + r.matcher, 0);
+                const kpiTotUtv = allRefVals.reduce((acc, r) => acc + r.totUtv, 0);
+                const kpiHemmaUtv = allRefVals.reduce((acc, r) => acc + r.hemmaUtv, 0);
+                const kpiBortaUtv = allRefVals.reduce((acc, r) => acc + r.bortaUtv, 0);
+                const kpiHemmaPct = kpiTotUtv > 0 ? Math.round((kpiHemmaUtv / kpiTotUtv) * 100) : 0;
+                const kpiPerMatch = kpiMatcher > 0 ? (kpiTotUtv / kpiMatcher).toFixed(2) : '0.00';
+
+                const kpiHtml = `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Utvisningar:</span>
+                        <span class="font-black text-rose-700">${kpiTotUtv.toLocaleString('sv-SE')} st</span>
+                        <span class="text-slate-300">|</span>
+                        <span><span class="font-bold text-emerald-600">H:</span> ${kpiHemmaUtv.toLocaleString('sv-SE')} (${kpiHemmaPct}%)</span>
+                        <span><span class="font-bold text-indigo-600">B:</span> ${kpiBortaUtv.toLocaleString('sv-SE')}</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="font-mono text-slate-600">${kpiPerMatch} / match</span>
+                    </div>`;
+
+                headHTML = `
+                    <tr>
+                        <th colspan="9" class="px-4 py-2.5 bg-slate-50 border-b border-slate-200">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="font-black text-slate-800">🟥 Domare: Utvisningar</span>
+                                ${kpiHtml}
+                            </div>
+                        </th>
+                    </tr>
+                    <tr class="bg-slate-50 text-slate-700 border-b border-slate-200">
+                        <th class="px-4 py-3 w-12 text-center">#</th>
+                        <th class="px-4 py-3 text-left">Domare</th>
+                        <th class="px-4 py-3 text-center">Säsonger</th>
+                        <th class="px-4 py-3 text-center">Dömda matcher</th>
+                        <th class="px-4 py-3 text-center font-bold text-rose-700 bg-rose-50/70">Utvisningar Tot</th>
+                        <th class="px-4 py-3 text-center text-emerald-700">Hemma</th>
+                        <th class="px-4 py-3 text-center text-indigo-700">Borta</th>
+                        <th class="px-4 py-3 text-center">Hemma-%</th>
+                        <th class="px-4 py-3 text-center">Utv / Match</th>
+                    </tr>
+                `;
+
+                if (sortedRefs.length === 0) {
+                    bodyHTML = `<tr><td colspan="9" class="px-4 py-8 text-center text-slate-500 font-bold">
+                        Ingen domar- eller utvisningsdata hittades för valt urval.
+                    </td></tr>`;
+                } else {
+                    bodyHTML = sortedRefs.map((r, idx) => {
+                        let rowClass = idx % 2 === 0 ? "bg-white" : "bg-slate-50";
+                        let hemmaPct = Math.round((r.hemmaUtv / r.totUtv) * 100);
+                        let perMatch = (r.totUtv / r.matcher).toFixed(2);
+                        let pctClass = hemmaPct >= 65 ? 'text-emerald-700 font-bold' : (hemmaPct <= 35 ? 'text-indigo-700 font-bold' : 'text-slate-600');
+                        let displayName = typeof window.formatPersonName === 'function' ? window.formatPersonName(r.rawName) : r.rawName.replace(/\\s\\d+$/, '').trim();
+
+                        return `
+                        <tr class="${rowClass} border-b border-slate-100 hover:bg-slate-100 transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400">${idx + 1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 hover:text-blue-600 hover:underline cursor-pointer transition-colors"
+                                title="Klicka för att se domarprofil"
+                                onclick="if(typeof openPersonModal === 'function') openPersonModal('${r.rawName.replace(/'/g, "\\'")}', 'ref')">
+                                ${displayName}
+                            </td>
+                            <td class="px-4 py-3 text-center text-slate-500">${r.sasonger.size}</td>
+                            <td class="px-4 py-3 text-center text-slate-600">${r.matcher}</td>
+                            <td class="px-4 py-3 text-center font-black text-rose-600 bg-rose-50/40">${r.totUtv}</td>
+                            <td class="px-4 py-3 text-center font-bold text-emerald-600">${r.hemmaUtv}</td>
+                            <td class="px-4 py-3 text-center font-bold text-indigo-600">${r.bortaUtv}</td>
+                            <td class="px-4 py-3 text-center ${pctClass}">${hemmaPct}%</td>
+                            <td class="px-4 py-3 text-center font-mono text-xs text-slate-700">${perMatch}</td>
+                        </tr>`;
+                    }).join('');
+                }
+
+                // ==========================================
+            // 📈 MÅL- & PUBLIKSNITT PER SÄSONG (GRAF + TABELL)
+            // ==========================================
+            } else if (view === 'season_goal_avg') {
+                const metricType = window._gavgMetricType || 'goals'; // 'goals' | 'audience'
+                const isAudience = (metricType === 'audience');
+                const halfFilter = window._gavgHalf || 'all';         // 'all' | 'h1' | 'h2'
+                const viewMode   = window._gavgMode || 'chart';       // 'chart' | 'table'
+
+                // Läs globalt Hemma/Borta-filter (dölj i publikläge där H/B inte gäller)
+                const locEl = document.getElementById('event-location-filter');
+                if (locEl) {
+                    if (isAudience) {
+                        locEl.classList.add('hidden');
+                        locEl.style.display = 'none';
+                    } else {
+                        locEl.classList.remove('hidden');
+                        locEl.style.display = 'inline-block';
+                    }
+                }
+                const locFilter = (!isAudience && locEl) ? locEl.value : (!isAudience ? (window.current_event_location || 'all') : 'all');
+
+                // Hjälpfunktion: Allsvenskan (HT-fält) -> Superettan (målminuter i Målskyttar)
+                const getHalfGoals = (m) => {
+                    const hm = parseInt(m.HM, 10);
+                    const bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return null;
+
+                    // 1. Numeriska HT-fält
+                    const rawH1 = m.HT_HM ?? m.HT_H ?? m.H_HT ?? m.HM1 ?? m.Halvtid_H;
+                    const rawB1 = m.HT_BM ?? m.HT_B ?? m.B_HT ?? m.BM1 ?? m.Halvtid_B;
+                    if (rawH1 !== undefined && rawH1 !== null && rawH1 !== '' && rawB1 !== undefined && rawB1 !== null && rawB1 !== '') {
+                        const h1 = parseInt(rawH1, 10);
+                        const b1 = parseInt(rawB1, 10);
+                        if (!isNaN(h1) && !isNaN(b1)) {
+                            return { h1, b1, h2: Math.max(0, hm - h1), b2: Math.max(0, bm - b1), hasHalf: true };
+                        }
+                    }
+
+                    // 2. Strängfält t.ex. "1-0" / "1–0"
+                    const htStr = String(m.Halvtid || m.HT || m.HT_Resultat || '').trim();
+                    const htMatch = htStr.match(/(\\d+)\\s*[-–:]\\s*(\\d+)/);
+                    if (htMatch) {
+                        const h1 = parseInt(htMatch[1], 10);
+                        const b1 = parseInt(htMatch[2], 10);
+                        return { h1, b1, h2: Math.max(0, hm - h1), b2: Math.max(0, bm - b1), hasHalf: true };
+                    }
+
+                    // 3. 0-0 är alltid 0-0 i båda halvlekar
+                    if (hm === 0 && bm === 0) {
+                        return { h1: 0, b1: 0, h2: 0, b2: 0, hasHalf: true };
+                    }
+
+                    // 4. Fallback via målminuter (Superettan)
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (Array.isArray(goals) && goals.length > 0) {
+                        let h1 = 0, b1 = 0, h2 = 0, b2 = 0, counted = 0;
+                        const hTeam = String(m.Hemmalag || '').trim();
+                        const bTeam = String(m.Bortalag || '').trim();
+
+                        goals.forEach(g => {
+                            const minRaw = String(g.minut ?? g.Minut ?? g.min ?? g.tid ?? '').trim();
+                            const minMatch = minRaw.match(/^(\\d+)/);
+                            if (!minMatch) return;
+
+                            const isFirstHalf = parseInt(minMatch[1], 10) <= 45;
+                            const gTeam = String(g.lag || g.Lag || g.klubb || g.Klubb || '').trim();
+
+                            if (gTeam === hTeam || g.isHome === true) {
+                                if (isFirstHalf) h1++; else h2++;
+                                counted++;
+                            } else if (gTeam === bTeam || g.isHome === false) {
+                                if (isFirstHalf) b1++; else b2++;
+                                counted++;
+                            }
+                        });
+                        if (counted > 0) return { h1, b1, h2, b2, hasHalf: true };
+                    }
+
+                    return { h1: 0, b1: 0, h2: 0, b2: 0, hasHalf: false };
+                };
+
+                const seasonMap = {};
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                    const hm = parseInt(m.HM, 10);
+                    const bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return;
+
+                    let halfInfo = null;
+                    if (!isAudience) {
+                        halfInfo = getHalfGoals(m);
+                        if (!halfInfo) return;
+                        if (halfFilter !== 'all' && !halfInfo.hasHalf) return;
+                    }
+
+                    const sasNum = parseInt(String(m.Säs || m.Säsnr || m.År || m.Säsong || '0').replace(/\\.0$/, ''), 10) || 0;
+                    const sasLabel = typeof getSeasonName === 'function'
+                        ? getSeasonName(m.Säs || m.Säsong)
+                        : String(m.Säsong || m.År || '-').trim();
+
+                    if (!seasonMap[sasLabel]) {
+                        seasonMap[sasLabel] = {
+                            label: sasLabel,
+                            sortKey: sasNum,
+                            matches: 0,
+                            goals: 0,
+                            homeGoals: 0,
+                            awayGoals: 0,
+                            publik: 0,
+                            publikMatches: 0,
+                            maxPublik: 0,
+                            minPublik: Infinity
+                        };
+                    }
+
+                    seasonMap[sasLabel].matches += 1;
+
+                    if (!isAudience) {
+                        let hGoals = hm, bGoals = bm;
+                        if (halfFilter === 'h1') { hGoals = halfInfo.h1; bGoals = halfInfo.b1; }
+                        if (halfFilter === 'h2') { hGoals = halfInfo.h2; bGoals = halfInfo.b2; }
+
+                        let selGoals = hGoals + bGoals;
+                        if (locFilter === 'home') selGoals = hGoals;
+                        if (locFilter === 'away') selGoals = bGoals;
+
+                        seasonMap[sasLabel].goals += selGoals;
+                        seasonMap[sasLabel].homeGoals += hGoals;
+                        seasonMap[sasLabel].awayGoals += bGoals;
+                    }
+
+                    // Samla publikdata (samma tvätt som i Kalender & Rytm)
+                    const publikVal = parseInt(String(m.Publik ?? '').replace(/\\s+/g, ''), 10);
+                    if (!isNaN(publikVal) && publikVal > 0) {
+                        seasonMap[sasLabel].publik += publikVal;
+                        seasonMap[sasLabel].publikMatches += 1;
+                        if (publikVal > seasonMap[sasLabel].maxPublik) seasonMap[sasLabel].maxPublik = publikVal;
+                        if (publikVal < seasonMap[sasLabel].minPublik) seasonMap[sasLabel].minPublik = publikVal;
+                    }
+                });
+
+                const rows = Object.values(seasonMap)
+                    .filter(r => isAudience ? r.publikMatches > 0 : r.matches > 0)
+                    .sort((a, b) => a.sortKey - b.sortKey || a.label.localeCompare(b.label))
+                    .map(r => ({
+                        ...r,
+                        avg: r.matches > 0 ? r.goals / r.matches : 0,
+                        homeAvg: r.matches > 0 ? r.homeGoals / r.matches : 0,
+                        awayAvg: r.matches > 0 ? r.awayGoals / r.matches : 0,
+                        publikAvg: r.publikMatches > 0 ? r.publik / r.publikMatches : 0
+                    }));
+
+                // KPI-summering
+                const totMatches       = rows.reduce((s, r) => s + r.matches, 0);
+                const totGoals         = rows.reduce((s, r) => s + r.goals, 0);
+                const overallAvg       = totMatches > 0 ? totGoals / totMatches : 0;
+
+                const totPublik        = rows.reduce((s, r) => s + r.publik, 0);
+                const totPublikMatches = rows.reduce((s, r) => s + r.publikMatches, 0);
+                const overallPublikAvg = totPublikMatches > 0 ? totPublik / totPublikMatches : 0;
+
+                const metricKey = isAudience ? 'publikAvg' : 'avg';
+                const maxRow = rows.length ? rows.reduce((a, b) => (b[metricKey] > a[metricKey] ? b : a), rows[0]) : null;
+                const minRow = rows.length ? rows.reduce((a, b) => (b[metricKey] < a[metricKey] ? b : a), rows[0]) : null;
+
+                // Kontrollfunktioner
+                window.updateGoalAvgView = function(newHalf, newMode, newMetricType = null) {
+                    if (newHalf !== null) window._gavgHalf = newHalf;
+                    if (newMode !== null) window._gavgMode = newMode;
+                    if (newMetricType !== null) window._gavgMetricType = newMetricType;
+                    if (typeof window.renderEventRecords === 'function') window.renderEventRecords();
+                };
+
+                const kpiHtml = rows.length === 0 ? '' : (isAudience
+                    ? `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span><span class="font-bold text-slate-500 uppercase text-[10px]">Snitt:</span> <b class="text-sky-700">${Math.round(overallPublikAvg).toLocaleString('sv-SE')}</b></span>
+                        <span class="text-slate-300">|</span>
+                        <span><b>${totPublik.toLocaleString('sv-SE')}</b> åskådare / ${totPublikMatches.toLocaleString('sv-SE')} matcher</span>
+                        ${maxRow ? `<span class="text-slate-300">|</span><span><span class="font-bold text-emerald-700">Högst:</span> ${maxRow.label} (<b>${Math.round(maxRow.publikAvg).toLocaleString('sv-SE')}</b>)</span>` : ''}
+                        ${minRow ? `<span class="text-slate-300">|</span><span><span class="font-bold text-rose-700">Lägst:</span> ${minRow.label} (<b>${Math.round(minRow.publikAvg).toLocaleString('sv-SE')}</b>)</span>` : ''}
+                    </div>`
+                    : `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        <span><span class="font-bold text-slate-500 uppercase text-[10px]">Snitt:</span> <b class="text-indigo-700">${overallAvg.toFixed(2).replace('.', ',')}</b></span>
+                        <span class="text-slate-300">|</span>
+                        <span><b>${totGoals.toLocaleString('sv-SE')}</b> mål / ${totMatches.toLocaleString('sv-SE')} matcher</span>
+                        ${maxRow ? `<span class="text-slate-300">|</span><span><span class="font-bold text-emerald-700">Högst:</span> ${maxRow.label} (<b>${maxRow.avg.toFixed(2).replace('.', ',')}</b>)</span>` : ''}
+                        ${minRow ? `<span class="text-slate-300">|</span><span><span class="font-bold text-rose-700">Lägst:</span> ${minRow.label} (<b>${minRow.avg.toFixed(2).replace('.', ',')}</b>)</span>` : ''}
+                    </div>`);
+
+                const metricBtnActive   = "bg-indigo-600 text-white shadow-xs";
+                const metricBtnInactive = "text-slate-600 hover:text-slate-900 hover:bg-slate-100";
+
+                const filterBar = `
+                    <tr class="bg-slate-50 border-b border-slate-200">
+                        <td colspan="6" class="px-4 py-2.5">
+                            <div class="flex flex-wrap items-center gap-3 text-xs">
+                                <!-- Perspektivväxlare: Mål / Publik -->
+                                <div class="inline-flex items-center bg-slate-200/80 p-0.5 rounded-md border border-slate-300/70">
+                                    <button onclick="window.updateGoalAvgView(null, null, 'goals')"
+                                        class="px-2.5 py-1 rounded font-bold transition-colors cursor-pointer ${!isAudience ? metricBtnActive : metricBtnInactive}">
+                                        ⚽ Mål
+                                    </button>
+                                    <button onclick="window.updateGoalAvgView(null, null, 'audience')"
+                                        class="px-2.5 py-1 rounded font-bold transition-colors cursor-pointer ${isAudience ? metricBtnActive : metricBtnInactive}">
+                                        👥 Publik
+                                    </button>
+                                </div>
+
+                                ${!isAudience ? `
+                                <div class="flex items-center gap-1.5">
+                                    <span class="font-bold text-slate-600 uppercase">Halvlek:</span>
+                                    <select onchange="window.updateGoalAvgView(this.value, null)" class="border border-slate-300 rounded px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer">
+                                        <option value="all" ${halfFilter === 'all' ? 'selected' : ''}>⏱️ Hela matchen</option>
+                                        <option value="h1" ${halfFilter === 'h1' ? 'selected' : ''}>1️⃣ 1:a halvlek</option>
+                                        <option value="h2" ${halfFilter === 'h2' ? 'selected' : ''}>2️⃣ 2:a halvlek</option>
+                                    </select>
+                                </div>` : ''}
+
+                                ${kpiHtml}
+
+                                <button onclick="window.updateGoalAvgView(null, '${viewMode === 'chart' ? 'table' : 'chart'}')"
+                                    class="ml-auto bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3 py-1.5 rounded-md transition-colors cursor-pointer shadow-xs">
+                                    ${viewMode === 'chart' ? '📋 Visa tabell' : '📈 Visa graf'}
+                                </button>
+                            </div>
+                        </td>
+                    </tr>`;
+
+                if (viewMode === 'chart') {
+                    headHTML = filterBar;
+                    bodyHTML = rows.length === 0
+                        ? `<tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen ${isAudience ? 'publikdata' : 'data'} hittades för valt urval.</td></tr>`
+                        : `<tr class="bg-white"><td colspan="6" class="p-4"><div class="relative w-full h-80 sm:h-96"><canvas id="goalAvgSeasonCanvas"></canvas></div></td></tr>`;
+
+                    // Rita Chart.js-grafen direkt efter att bodyHTML injicerats i DOM:en
+                    setTimeout(() => {
+                        const canvas = document.getElementById('goalAvgSeasonCanvas');
+                        if (!canvas || typeof Chart === 'undefined') return;
+                        if (window.goalAvgSeasonInstance) window.goalAvgSeasonInstance.destroy();
+
+                        const lineColor = isAudience
+                            ? '#0284c7'
+                            : (locFilter === 'home' ? '#059669' : (locFilter === 'away' ? '#e11d48' : '#4f46e5'));
+                        const fillColor = isAudience
+                            ? 'rgba(2, 132, 199, 0.12)'
+                            : (locFilter === 'home' ? 'rgba(5, 150, 105, 0.12)' : (locFilter === 'away' ? 'rgba(225, 29, 72, 0.12)' : 'rgba(79, 70, 229, 0.12)'));
+                        const totalLineColor = '#d97706';
+                        const totalFillColor = 'rgba(217, 119, 6, 0.12)';
+
+                        const primaryLabel   = isAudience ? 'Publik / match' : 'Mål / match';
+                        const secondaryLabel = isAudience ? 'Total publik'   : 'Antal mål';
+
+                        const primaryData   = isAudience
+                            ? rows.map(r => Math.round(r.publikAvg))
+                            : rows.map(r => Number(r.avg.toFixed(2)));
+                        const secondaryData = isAudience
+                            ? rows.map(r => r.publik)
+                            : rows.map(r => r.goals);
+
+                        const avgSecondaryPerSeason = rows.length > 0
+                            ? (isAudience ? totPublik : totGoals) / rows.length
+                            : 0;
+
+                        const avgPrimaryVal   = isAudience ? Math.round(overallPublikAvg) : Number(overallAvg.toFixed(2));
+                        const avgSecondaryVal = isAudience ? Math.round(avgSecondaryPerSeason) : Number(avgSecondaryPerSeason.toFixed(1));
+
+                        const avgPrimaryLabel = isAudience
+                            ? `Snitt hela perioden (${avgPrimaryVal.toLocaleString('sv-SE')})`
+                            : `Snitt hela perioden (${overallAvg.toFixed(2).replace('.', ',')})`;
+                        const avgSecondaryLabel = isAudience
+                            ? `Snitt hela perioden (${avgSecondaryVal.toLocaleString('sv-SE')} / säs)`
+                            : `Snitt hela perioden (${avgSecondaryPerSeason.toFixed(1).replace('.', ',')} mål/säs)`;
+
+                        let activeMetric = 'avg'; // 'avg' | 'total'
+
+                        window.goalAvgSeasonInstance = new Chart(canvas.getContext('2d'), {
+                            type: 'line',
+                            data: {
+                                labels: rows.map(r => r.label),
+                                datasets: [
+                                    {
+                                        label: primaryLabel,
+                                        data: primaryData,
+                                        borderColor: lineColor,
+                                        backgroundColor: fillColor,
+                                        borderWidth: 2,
+                                        pointRadius: rows.length > 40 ? 2 : 3.5,
+                                        pointHoverRadius: 5,
+                                        tension: 0.2,
+                                        fill: true,
+                                        hidden: false
+                                    },
+                                    {
+                                        label: secondaryLabel,
+                                        data: secondaryData,
+                                        borderColor: totalLineColor,
+                                        backgroundColor: totalFillColor,
+                                        borderWidth: 2,
+                                        pointRadius: rows.length > 40 ? 2 : 3.5,
+                                        pointHoverRadius: 5,
+                                        tension: 0.2,
+                                        fill: true,
+                                        hidden: true
+                                    },
+                                    {
+                                        label: avgPrimaryLabel,
+                                        data: rows.map(() => avgPrimaryVal),
+                                        borderColor: '#94a3b8',
+                                        borderWidth: 1.5,
+                                        borderDash: [5, 5],
+                                        pointRadius: 0,
+                                        fill: false
+                                    }
+                                ]
+                            },
+                            options: {
+                                responsive: true,
+                                maintainAspectRatio: false,
+                                interaction: { mode: 'index', intersect: false },
+                                plugins: {
+                                    legend: {
+                                        display: true,
+                                        position: 'top',
+                                        labels: { boxWidth: 12, font: { size: 11 } },
+                                        onClick: (e, legendItem, legend) => {
+                                            const idx = legendItem.datasetIndex;
+                                            const ci = legend.chart;
+                                            const isVisible = ci.isDatasetVisible(idx);
+
+                                            if (idx === 0) {
+                                                // Klick på snittlinjen ("Mål / match" eller "Publik / match")
+                                                if (!isVisible) {
+                                                    activeMetric = 'avg';
+                                                    ci.setDatasetVisibility(0, true);
+                                                    ci.setDatasetVisibility(1, false);
+                                                    ci.data.datasets[2].label = avgPrimaryLabel;
+                                                    ci.data.datasets[2].data = rows.map(() => avgPrimaryVal);
+                                                    ci.options.scales.y.title.text = primaryLabel;
+                                                } else {
+                                                    ci.setDatasetVisibility(0, false);
+                                                }
+                                            } else if (idx === 1) {
+                                                // Klick på totallinjen ("Antal mål" eller "Total publik")
+                                                if (!isVisible) {
+                                                    activeMetric = 'total';
+                                                    ci.setDatasetVisibility(1, true);
+                                                    ci.setDatasetVisibility(0, false);
+                                                    ci.data.datasets[2].label = avgSecondaryLabel;
+                                                    ci.data.datasets[2].data = rows.map(() => avgSecondaryVal);
+                                                    ci.options.scales.y.title.text = secondaryLabel;
+                                                } else {
+                                                    ci.setDatasetVisibility(1, false);
+                                                }
+                                            } else {
+                                                // Klick på "Snitt hela perioden"
+                                                ci.setDatasetVisibility(idx, !isVisible);
+                                            }
+                                            ci.update();
+                                        }
+                                    },
+                                    tooltip: {
+                                        callbacks: {
+                                            label: (ctx) => {
+                                                if (isAudience) {
+                                                    if (ctx.datasetIndex === 0) return `${ctx.dataset.label}: ${Number(ctx.raw).toLocaleString('sv-SE')} åsk/match`;
+                                                    if (ctx.datasetIndex === 1) return `${ctx.dataset.label}: ${Number(ctx.raw).toLocaleString('sv-SE')} åskådare`;
+                                                    const unit = activeMetric === 'total' ? 'åsk/säs' : 'åsk/match';
+                                                    return `Snitt hela perioden: ${Number(ctx.raw).toLocaleString('sv-SE')} ${unit}`;
+                                                } else {
+                                                    if (ctx.datasetIndex === 0) return `${ctx.dataset.label}: ${String(ctx.raw).replace('.', ',')} mål/match`;
+                                                    if (ctx.datasetIndex === 1) return `${ctx.dataset.label}: ${Number(ctx.raw).toLocaleString('sv-SE')} mål`;
+                                                    const unit = activeMetric === 'total' ? 'mål/säs' : 'mål/match';
+                                                    return `Snitt hela perioden: ${String(ctx.raw).replace('.', ',')} ${unit}`;
+                                                }
+                                            },
+                                            afterBody: (items) => {
+                                                const idx = items[0]?.dataIndex;
+                                                if (idx === undefined || !rows[idx]) return '';
+                                                const r = rows[idx];
+                                                if (isAudience) {
+                                                    return `Total publik: ${r.publik.toLocaleString('sv-SE')} | Matcher (m. data): ${r.publikMatches} st | Max: ${r.maxPublik.toLocaleString('sv-SE')}`;
+                                                }
+                                                return `Mål: ${r.goals} st | Matcher: ${r.matches} st | Snitt: ${r.avg.toFixed(2).replace('.', ',')}`;
+                                            }
+                                        }
+                                    }
+                                },
+                                scales: {
+                                    y: {
+                                        beginAtZero: true,
+                                        title: { display: true, text: primaryLabel, font: { size: 11, weight: 'bold' } },
+                                        ticks: { callback: (v) => Number(v).toLocaleString('sv-SE') }
+                                    },
+                                    x: { grid: { display: false }, ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20, font: { size: 10 } } }
+                                }
+                            }
+                        });
+                    }, 0);
+                } else if (isAudience) {
+                    headHTML = `
+                        ${filterBar}
+                        <tr class="bg-slate-50 text-slate-700 border-b border-slate-200">
+                            <th class="px-4 py-3 text-left">Säsong</th>
+                            <th class="px-4 py-3 text-center">Matcher (m. publik)</th>
+                            <th class="px-4 py-3 text-center">Total publik</th>
+                            <th class="px-4 py-3 text-center font-bold text-sky-700 bg-sky-50/70">Publiksnitt</th>
+                            <th class="px-4 py-3 text-center text-emerald-700">Högsta matchpublik</th>
+                            <th class="px-4 py-3 text-center text-rose-700">Lägsta matchpublik</th>
+                        </tr>`;
+
+                    const descRows = [...rows].reverse();
+                    bodyHTML = descRows.length === 0
+                        ? `<tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen publikdata hittades för valt urval.</td></tr>`
+                        : descRows.map((r, idx) => `
+                            <tr class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/50 transition-colors">
+                                <td class="px-4 py-2.5 font-bold text-slate-800">${r.label}</td>
+                                <td class="px-4 py-2.5 text-center text-slate-600">${r.publikMatches}${r.publikMatches !== r.matches ? ` <span class="text-xs text-slate-400">/ ${r.matches}</span>` : ''}</td>
+                                <td class="px-4 py-2.5 text-center font-semibold text-slate-700">${r.publik.toLocaleString('sv-SE')}</td>
+                                <td class="px-4 py-2.5 text-center font-black text-sky-700 bg-sky-50/20">${Math.round(r.publikAvg).toLocaleString('sv-SE')}</td>
+                                <td class="px-4 py-2.5 text-center text-emerald-700 font-medium">${r.maxPublik > 0 ? r.maxPublik.toLocaleString('sv-SE') : '-'}</td>
+                                <td class="px-4 py-2.5 text-center text-rose-700 font-medium">${isFinite(r.minPublik) ? r.minPublik.toLocaleString('sv-SE') : '-'}</td>
+                            </tr>`).join('');
+                } else {
+                    headHTML = `
+                        ${filterBar}
+                        <tr class="bg-slate-50 text-slate-700 border-b border-slate-200">
+                            <th class="px-4 py-3 text-left">Säsong</th>
+                            <th class="px-4 py-3 text-center">Matcher</th>
+                            <th class="px-4 py-3 text-center">Mål (urval)</th>
+                            <th class="px-4 py-3 text-center font-bold text-indigo-700 bg-indigo-50/70">Snitt / match</th>
+                            <th class="px-4 py-3 text-center text-emerald-700">Hemma (snitt)</th>
+                            <th class="px-4 py-3 text-center text-rose-700">Borta (snitt)</th>
+                        </tr>`;
+
+                    const descRows = [...rows].reverse();
+                    bodyHTML = descRows.length === 0
+                        ? `<tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen data hittades för valt urval.</td></tr>`
+                        : descRows.map((r, idx) => `
+                            <tr class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/50 transition-colors">
+                                <td class="px-4 py-2.5 font-bold text-slate-800">${r.label}</td>
+                                <td class="px-4 py-2.5 text-center text-slate-600">${r.matches}</td>
+                                <td class="px-4 py-2.5 text-center font-semibold text-slate-700">${r.goals}</td>
+                                <td class="px-4 py-2.5 text-center font-black text-indigo-700 bg-indigo-50/20">${r.avg.toFixed(2).replace('.', ',')}</td>
+                                <td class="px-4 py-2.5 text-center text-emerald-700 font-medium">${r.homeAvg.toFixed(2).replace('.', ',')} <span class="text-xs text-slate-400">(${r.homeGoals})</span></td>
+                                <td class="px-4 py-2.5 text-center text-rose-700 font-medium">${r.awayAvg.toFixed(2).replace('.', ',')} <span class="text-xs text-slate-400">(${r.awayGoals})</span></td>
+                            </tr>`).join('');
+                }
+
+                // ==========================================
+            // 📅 KURIOSA: SAMMA DAG (Punkt 1: Mål & Resultat)
+            // ==========================================
+            } else if (view === 'same_day_curiosa') {
+                const subView = document.getElementById('same-day-subview')?.value || 'most_goals';
+                const daysMap = {};
+
+                const getCleanFullName = (raw) => {
+                    let s = String(raw || '').split('(')[0].trim();
+                    if (s.includes(',')) {
+                        let p = s.split(',');
+                        s = `${p.slice(1).join(' ').trim()} ${p[0].trim()}`;
+                    }
+                    // Filtrera bort rena siffror (t.ex. "David 1 Andersson" -> "David Andersson")
+                    return s.split(' ').filter(w => w && !/^[0-9]+$/.test(w)).join(' ').trim();
+                };
+
+                // 1. Gruppera alla matcher per exakt datum (ÅÅÅÅ-MM-DD)
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                    let dStr = m.Datum ? String(m.Datum).substring(0, 10) : (m.Matchdatum ? String(m.Matchdatum).substring(0, 10) : '');
+                    if (!dStr || dStr.length < 10 || dStr.toLowerCase() === 'nan') return;
+
+                    let hm = parseInt(m.HM, 10);
+                    let bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return;
+
+                    if (!daysMap[dStr]) {
+                        daysMap[dStr] = {
+                            datum: dStr,
+                            sasong: typeof getSeasonName === 'function' ? getSeasonName(m.Säs || m.Säsong) : (m.Säsong || m.År || '-'),
+                            matches: [],
+                            totalGoals: 0,
+                            zeroZeroCount: 0,
+                            scoreCounts: {},
+                            scoreCountsNorm: {},
+                            uniqueScorers: new Set(),
+                            hattrickPlayers: [],
+                            penalties: 0,
+                            redCards: 0,
+                            ownGoals: 0,
+                            cleanSheets: 0,
+                            totalAttendance: 0,
+                            attendanceMatches: 0,
+                            nameToRawSet: {},     // { "Johan Andersson": Set(["Johan Andersson (1983)", ...]) }
+                            sameNameMatches: [],  // Lista på matcher med namnar
+                            surnameGoals: {},      // { "Andersson": { goals: 5, players: Set([...]) } }
+                            firstnameGoals: {}
+                        };
+                    }
+
+                    let d = daysMap[dStr];
+                    d.matches.push(m);
+                    d.totalGoals += (hm + bm);
+                    if (hm === 0 && bm === 0) d.zeroZeroCount += 1;
+                    if (bm === 0) d.cleanSheets += 1; // Hemmalaget höll nollan
+                    if (hm === 0) d.cleanSheets += 1; // Bortalaget höll nollan
+
+                    const cards = m.Utvisningar || [];
+                    if (Array.isArray(cards)) {
+                        d.redCards += cards.length;
+                    }
+
+                    let att = parseInt(String(m.Publik || '').replace(/\\s+/g, ''), 10);
+                    if (!isNaN(att) && att > 0) {
+                        d.totalAttendance += att;
+                        d.attendanceMatches += 1;
+                    }
+
+                    // Resultaträknare för dagen (exakt H–B samt sammanslaget oavsett ordning)
+                    let resKey = `${hm}–${bm}`;
+                    d.scoreCounts[resKey] = (d.scoreCounts[resKey] || 0) + 1;
+                    let normKey = `${Math.max(hm, bm)}–${Math.min(hm, bm)}`;
+                    d.scoreCountsNorm[normKey] = (d.scoreCountsNorm[normKey] || 0) + 1;
+
+                    // Målskyttar & Hattricks i matchen
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (Array.isArray(goals)) {
+                        let matchScorerCount = {};
+                        let matchNameToRaw = {}; // <--- LÄGG TILL DENNA RAD!
+                        goals.forEach(g => {
+                            let rawS = String(g.skytt || g.Spelare || '').trim();
+                            let notLow = String(g.not || '').toLowerCase();
+                            let sLow = rawS.toLowerCase();
+
+                            if (notLow.includes('straff')) d.penalties += 1;
+                            if (sLow.includes('självmål') || notLow.includes('självmål') || notLow.includes('sjm')) {
+                                d.ownGoals += 1;
+                                return; // Hoppa vidare så självmål inte räknas som unik målskytt/hattrick
+                            }
+                            if (!rawS || rawS.toLowerCase() === 'okänd' || rawS.toLowerCase().includes('självmål')) return;
+                            d.uniqueScorers.add(rawS);
+                            matchScorerCount[rawS] = (matchScorerCount[rawS] || 0) + 1;
+                            let cleanFull = getCleanFullName(rawS);
+                            if (cleanFull) {
+                                // 1. Namnar samma dag
+                                if (!d.nameToRawSet[cleanFull]) d.nameToRawSet[cleanFull] = new Set();
+                                d.nameToRawSet[cleanFull].add(rawS);
+
+                                // 2. Namnar samma match
+                                if (!matchNameToRaw[cleanFull]) matchNameToRaw[cleanFull] = new Set();
+                                matchNameToRaw[cleanFull].add(rawS);
+
+                                // 3. Efternamnsdominans (kräver minst förnamn + efternamn och med gemensam efternamns-normering)
+                                let nameParts = cleanFull.split(' ');
+                                if (nameParts.length >= 2) {
+                                    let surname = getNormalizedSurname(nameParts[nameParts.length - 1]);
+                                    if (surname) {
+                                        if (!d.surnameGoals[surname]) d.surnameGoals[surname] = { goals: 0, players: new Set() };
+                                        d.surnameGoals[surname].goals += 1;
+                                        d.surnameGoals[surname].players.add(rawS);
+                                    }
+                                } // <--- 1. Stänger efternamns-if
+
+                                // 4. Förnamnsdominans (med namn-normering)
+                                if (nameParts.length >= 1) {
+                                    let normFirst = getNormalizedFirstName(nameParts[0]);
+                                    if (normFirst && normFirst !== 'Okänd') {
+                                        if (!d.firstnameGoals[normFirst]) d.firstnameGoals[normFirst] = { goals: 0, players: new Set() };
+                                        d.firstnameGoals[normFirst].goals += 1;
+                                        d.firstnameGoals[normFirst].players.add(rawS);
+                                    }
+                                }
+                            } // <--- 2. Stänger if (cleanFull)
+                        });
+                        Object.entries(matchScorerCount).forEach(([player, cnt]) => {
+                            if (cnt >= 3) {
+                                let cleanP = typeof window.formatPersonName === 'function'
+                                    ? window.formatPersonName(player)
+                                    : player.split('(')[0].trim();
+                                d.hattrickPlayers.push(`${cleanP} (${cnt})`);
+                            }
+                        });
+                        Object.entries(matchNameToRaw).forEach(([cleanFull, rawSet]) => {
+                            if (rawSet.size >= 2) {
+                                let origH = m.Hemmalag_Org || m.Hemmalag;
+                                let origB = m.Bortalag_Org || m.Bortalag;
+                                d.sameNameMatches.push(`${cleanFull} (${origH}–${origB} ${hm}–${bm})`);
+                            }
+                        });
+                    }
+                });
+
+                // Spara globalt så att klick på ett datum kan öppna matchlistan
+                window._sameDayCache = daysMap;
+
+                let rows = Object.values(daysMap);
+                let metricHeader = '';
+                let detailHeader = '';
+
+                // 2. Filtrera & sortera beroende på vald underkategori
+                if (subView === 'most_goals') {
+                    metricHeader = 'Totalt mål';
+                    detailHeader = 'Snitt / match';
+                    rows.sort((a, b) => b.totalGoals - a.totalGoals || b.matches.length - a.matches.length);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.totalGoals} mål`,
+                        detailVal: `${(d.totalGoals / d.matches.length).toFixed(2)} mål/match`
+                    }));
+                } else if (subView === 'highest_avg') {
+                    metricHeader = 'Målsnitt';
+                    detailHeader = 'Totalt mål';
+                    rows = rows.filter(d => d.matches.length >= 4);
+                    rows.sort((a, b) => (b.totalGoals / b.matches.length) - (a.totalGoals / a.matches.length) || b.totalGoals - a.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${(d.totalGoals / d.matches.length).toFixed(2)}`,
+                        detailVal: `${d.totalGoals} mål på ${d.matches.length} matcher`
+                    }));
+                } else if (subView === 'most_00') {
+                    metricHeader = 'Antal 0–0';
+                    detailHeader = 'Andel av dagens matcher';
+                    rows = rows.filter(d => d.zeroZeroCount > 0);
+                    rows.sort((a, b) => b.zeroZeroCount - a.zeroZeroCount || a.totalGoals - b.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.zeroZeroCount} st`,
+                        detailVal: `${Math.round((d.zeroZeroCount / d.matches.length) * 100)}% (${d.totalGoals} mål totalt)`
+                    }));
+                } else if (subView === 'deja_vu') {
+                    metricHeader = 'Identiska resultat';
+                    detailHeader = 'Resultatet';
+                    rows = rows.map(d => {
+                        let bestRes = '-';
+                        let bestCnt = 0;
+                        Object.entries(d.scoreCounts).forEach(([res, cnt]) => {
+                            if (cnt > bestCnt) { bestCnt = cnt; bestRes = res; }
+                        });
+                        return { ...d, bestRes, bestCnt };
+                    }).filter(d => d.bestCnt >= 2);
+                    rows.sort((a, b) => b.bestCnt - a.bestCnt || b.matches.length - a.matches.length);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.bestCnt} matcher`,
+                        detailVal: `Alla slutade ${d.bestRes}`
+                    }));
+                } else if (subView === 'unique_scorers') {
+                    metricHeader = 'Unika målskyttar';
+                    detailHeader = 'Totalt mål';
+                    rows = rows.filter(d => d.uniqueScorers.size > 0);
+                    rows.sort((a, b) => b.uniqueScorers.size - a.uniqueScorers.size || b.totalGoals - a.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.uniqueScorers.size} st`,
+                        detailVal: `${d.totalGoals} mål totalt`
+                    }));
+                } else if (subView === 'hattricks') {
+                    metricHeader = 'Antal hattricks';
+                    detailHeader = 'Spelare (mål)';
+                    rows = rows.filter(d => d.hattrickPlayers.length > 0);
+                    rows.sort((a, b) => b.hattrickPlayers.length - a.hattrickPlayers.length || b.totalGoals - a.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.hattrickPlayers.length} st`,
+                        detailVal: d.hattrickPlayers.join(', ')
+                    }));
+                    } else if (subView === 'penalties') {
+                    metricHeader = 'Straffmål';
+                    detailHeader = 'Andel av dagens mål';
+                    rows = rows.filter(d => d.penalties > 0);
+                    rows.sort((a, b) => b.penalties - a.penalties || b.totalGoals - a.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.penalties} st`,
+                        detailVal: `${Math.round((d.penalties / Math.max(1, d.totalGoals)) * 100)}% (${d.totalGoals} mål totalt)`
+                    }));
+                } else if (subView === 'red_cards') {
+                    metricHeader = 'Utvisningar';
+                    detailHeader = 'Snitt / match';
+                    rows = rows.filter(d => d.redCards > 0);
+                    rows.sort((a, b) => b.redCards - a.redCards || b.matches.length - a.matches.length);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.redCards} st`,
+                        detailVal: `${(d.redCards / d.matches.length).toFixed(2)} röda / match`
+                    }));
+                } else if (subView === 'own_goals') {
+                    metricHeader = 'Självmål';
+                    detailHeader = 'Totalt mål';
+                    rows = rows.filter(d => d.ownGoals > 0);
+                    rows.sort((a, b) => b.ownGoals - a.ownGoals || b.totalGoals - a.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.ownGoals} st`,
+                        detailVal: `${d.totalGoals} mål totalt under dagen`
+                    }));
+                } else if (subView === 'clean_sheets') {
+                    metricHeader = 'Hållna nollor';
+                    detailHeader = 'Andel av lag i spel';
+                    rows = rows.filter(d => d.cleanSheets > 0);
+                    rows.sort((a, b) => b.cleanSheets - a.cleanSheets || a.totalGoals - b.totalGoals);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.cleanSheets} st`,
+                        detailVal: `${Math.round((d.cleanSheets / (d.matches.length * 2)) * 100)}% av lagen (${d.totalGoals} mål totalt)`
+                    }));
+                    } else if (subView === 'most_attendance') {
+                    metricHeader = 'Totalt publik';
+                    detailHeader = 'Snitt / match';
+                    rows = rows.filter(d => d.totalAttendance > 0);
+                    rows.sort((a, b) => b.totalAttendance - a.totalAttendance);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.totalAttendance.toLocaleString('sv-SE')}`,
+                        detailVal: `${Math.round(d.totalAttendance / Math.max(1, d.attendanceMatches)).toLocaleString('sv-SE')} / match (${d.attendanceMatches} matcher med publik)`
+                    }));
+                } else if (subView === 'highest_avg_attendance') {
+                    metricHeader = 'Publiksnitt';
+                    detailHeader = 'Totalt publik';
+                    rows = rows.filter(d => d.attendanceMatches >= 4);
+                    rows.sort((a, b) => (b.totalAttendance / b.attendanceMatches) - (a.totalAttendance / a.attendanceMatches));
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${Math.round(d.totalAttendance / d.attendanceMatches).toLocaleString('sv-SE')}`,
+                        detailVal: `${d.totalAttendance.toLocaleString('sv-SE')} totalt på ${d.attendanceMatches} matcher`
+                    }));
+                    } else if (subView === 'same_name_day') {
+                    metricHeader = 'Namne-par';
+                    detailHeader = 'Olika målskyttar med samma namn';
+                    rows = rows.map(d => {
+                        let dupes = [];
+                        Object.entries(d.nameToRawSet).forEach(([name, rawSet]) => {
+                            if (rawSet.size >= 2) dupes.push(`${name} (${rawSet.size} st)`);
+                        });
+                        return { ...d, dupes };
+                    }).filter(d => d.dupes.length > 0);
+                    rows.sort((a, b) => b.dupes.length - a.dupes.length || b.datum.localeCompare(a.datum));
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.dupes.length} namn`,
+                        detailVal: d.dupes.join(', ')
+                    }));
+                } else if (subView === 'same_name_match') {
+                    metricHeader = 'Förekomster';
+                    detailHeader = 'Namn & Match';
+                    rows = rows.filter(d => d.sameNameMatches.length > 0);
+                    rows.sort((a, b) => b.sameNameMatches.length - a.sameNameMatches.length || b.datum.localeCompare(a.datum));
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.sameNameMatches.length} st`,
+                        detailVal: d.sameNameMatches.join(' | ')
+                    }));
+                } else if (subView === 'same_surname_day') {
+                    metricHeader = 'Mål / Efternamn';
+                    detailHeader = 'Efternamn (antal unika målskyttar)';
+                    rows = rows.map(d => {
+                        let bestSur = '-';
+                        let bestGoals = 0;
+                        let bestPlayers = 0;
+                        Object.entries(d.surnameGoals).forEach(([sur, obj]) => {
+                            if (obj.goals > bestGoals || (obj.goals === bestGoals && obj.players.size > bestPlayers)) {
+                                bestGoals = obj.goals;
+                                bestSur = sur;
+                                bestPlayers = obj.players.size;
+                            }
+                        });
+                        return { ...d, bestSur, bestGoals, bestPlayers };
+                    }).filter(d => d.bestGoals >= 2);
+                    rows.sort((a, b) => b.bestGoals - a.bestGoals || b.bestPlayers - a.bestPlayers);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.bestGoals} mål`,
+                        detailVal: `${d.bestSur} (${d.bestPlayers} olika målskyttar)`
+                    }));
+                } else if (subView === 'same_firstname_day') {
+                    metricHeader = 'Mål / Förnamn';
+                    detailHeader = 'Förnamn (antal unika målskyttar)';
+                    rows = rows.map(d => {
+                        let bestFirst = '-';
+                        let bestGoals = 0;
+                        let bestPlayers = 0;
+                        Object.entries(d.firstnameGoals).forEach(([fn, obj]) => {
+                            if (obj.goals > bestGoals || (obj.goals === bestGoals && obj.players.size > bestPlayers)) {
+                                bestGoals = obj.goals;
+                                bestFirst = fn;
+                                bestPlayers = obj.players.size;
+                            }
+                        });
+                        return { ...d, bestFirst, bestGoals, bestPlayers };
+                    }).filter(d => d.bestGoals >= 2);
+                    rows.sort((a, b) => b.bestGoals - a.bestGoals || b.bestPlayers - a.bestPlayers);
+                    rows = rows.slice(0, 50).map(d => ({
+                        ...d,
+                        metricVal: `${d.bestGoals} mål`,
+                        detailVal: `${d.bestFirst} (${d.bestPlayers} olika målskyttar)`
+                    }));
+                } else if (subView === 'all_days_desc') {
+                    metricHeader = 'Totalt mål';
+                    detailHeader = 'Publiksnitt (Totalt)';
+                    rows.sort((a, b) => b.datum.localeCompare(a.datum)); // Senaste datum överst
+                    rows = rows.map(d => ({
+                        ...d,
+                        metricVal: `${d.totalGoals} mål`,
+                        detailVal: d.attendanceMatches > 0
+                            ? `${Math.round(d.totalAttendance / d.attendanceMatches).toLocaleString('sv-SE')} / match (${d.totalAttendance.toLocaleString('sv-SE')})`
+                            : 'Ingen publikdata'
+                    }));
+                }
+
+                // 3. Bygg tabellen
+                const speldagHeader = (subView === 'all_days_desc')
+                    ? `Speldag (${rows.length.toLocaleString('sv-SE')} st)`
+                    : 'Speldag';
+
+                headHTML = `
+                    <tr>
+                        <th class="px-4 py-3 w-12 text-center">#</th>
+                        <th class="px-4 py-3">${speldagHeader}</th>
+                        <th class="px-4 py-3 text-center">Säsong</th>
+                        <th class="px-4 py-3 text-center">Matcher</th>
+                        <th class="px-4 py-3 text-center font-extrabold text-white bg-indigo-600 rounded-t-sm shadow-inner">${metricHeader}</th>
+                        <th class="px-4 py-3">${detailHeader}</th>
+                    </tr>`;
+
+                bodyHTML = rows.length === 0
+                    ? `<tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 font-bold">Inga dagar hittades för detta val.</td></tr>`
+                    : rows.map((d, idx) => {
+                        const rowNum = (subView === 'all_days_desc') ? (rows.length - idx) : (idx + 1);
+                        return `
+                        <tr onclick="openSameDayModal('${d.datum}')" class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att se alla matcher denna dag">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400">${rowNum}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800 hover:text-blue-600 font-mono">${d.datum}</td>
+                            <td class="px-4 py-3 text-center text-xs text-slate-600">${d.sasong}</td>
+                            <td class="px-4 py-3 text-center text-slate-600">${d.matches.length}</td>
+                            <td class="px-4 py-3 text-center font-black text-indigo-700 bg-indigo-50/30">${d.metricVal}</td>
+                            <td class="px-4 py-3 text-xs text-slate-600">${d.detailVal}</td>
+                        </tr>`;
+                    }).join('');
+
+            // ==========================================
+            // 📆 PÅ DENNA DAG (HISTORISK ALMANACKA)
+            // ==========================================
+            } else if (view === 'on_this_day') {
+                const selectedMonth = document.getElementById('otd-month-filter')?.value || 'all';
+                const otdMap = {};
+
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                    let dStr = m.Datum ? String(m.Datum).substring(0, 10) : (m.Matchdatum ? String(m.Matchdatum).substring(0, 10) : '');
+                    if (!dStr || dStr.length < 10 || dStr.toLowerCase() === 'nan') return;
+
+                    let mm = dStr.substring(5, 7);
+                    let dd = dStr.substring(8, 10);
+                    let mmdd = `${mm}-${dd}`;
+
+                    if (selectedMonth !== 'all' && mm !== selectedMonth) return;
+
+                    let hm = parseInt(m.HM, 10);
+                    let bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return;
+
+                    if (!otdMap[mmdd]) {
+                        otdMap[mmdd] = {
+                            mmdd, mm: parseInt(mm, 10), dd: parseInt(dd, 10),
+                            matches: [], seasons: new Set(), totalGoals: 0, totalAttendance: 0, attendanceMatches: 0
+                        };
+                    }
+                    let d = otdMap[mmdd];
+                    d.matches.push(m);
+                    d.seasons.add(typeof getSeasonName === 'function' ? getSeasonName(m.Säs || m.Säsong) : (m.Säsong || dStr.substring(0, 4)));
+                    d.totalGoals += (hm + bm);
+
+                    let att = parseInt(String(m.Publik || '').split(' ').join(''), 10);
+                    if (!isNaN(att) && att > 0) {
+                        d.totalAttendance += att;
+                        d.attendanceMatches += 1;
+                    }
+                });
+
+                window._onThisDayCache = otdMap;
+                const allRows = Object.values(otdMap);
+                const sortKey = window._otdSort || 'date';
+
+                // 1. Plocka fram Topp 3 för Matcher och Mål (följer valt månadsfilter)
+                const top3Matches = [...allRows]
+                    .sort((a, b) => b.matches.length - a.matches.length || b.totalGoals - a.totalGoals)
+                    .slice(0, 3);
+                const top3Goals = [...allRows]
+                    .sort((a, b) => b.totalGoals - a.totalGoals || b.matches.length - a.matches.length)
+                    .slice(0, 3);
+
+                // 2. Sortera huvudtabellen efter vald kolumn
+                let rows = [...allRows].sort((a, b) => {
+                    if (sortKey === 'seasons') return b.seasons.size - a.seasons.size || b.matches.length - a.matches.length;
+                    if (sortKey === 'matches') return b.matches.length - a.matches.length || b.totalGoals - a.totalGoals;
+                    if (sortKey === 'goals') return b.totalGoals - a.totalGoals || b.matches.length - a.matches.length;
+                    if (sortKey === 'avg') return (b.totalGoals / b.matches.length) - (a.totalGoals / a.matches.length);
+                    if (sortKey === 'att') {
+                        let attA = a.attendanceMatches > 0 ? a.totalAttendance / a.attendanceMatches : 0;
+                        let attB = b.attendanceMatches > 0 ? b.totalAttendance / b.attendanceMatches : 0;
+                        return attB - attA;
+                    }
+                    return a.mm - b.mm || a.dd - b.dd; // Standard: kronologiskt (date)
+                });
+
+                // Hjälpare för klickbara rubriker med tydlig aktiv markering
+                const thCls = (key, align = 'text-center') =>
+                    key === sortKey
+                        ? `px-4 py-3 ${align} font-extrabold text-white bg-indigo-600 rounded-t-sm cursor-pointer select-none`
+                        : `px-4 py-3 ${align} cursor-pointer hover:bg-slate-200/70 transition-colors select-none`;
+
+                headHTML = `
+                    <tr>
+                        <th onclick="setOtdSort('date')" class="${thCls('date', 'text-left')}" title="Sortera kronologiskt">Datum ${sortKey === 'date' ? '▲' : ''}</th>
+                        <th class="px-4 py-3 text-center">Årstid</th>
+                        <th onclick="setOtdSort('seasons')" class="${thCls('seasons')}" title="Sortera på flest säsonger">Säsonger ${sortKey === 'seasons' ? '▼' : ''}</th>
+                        <th onclick="setOtdSort('matches')" class="${thCls('matches')}" title="Sortera på flest matcher">Matcher ${sortKey === 'matches' ? '▼' : ''}</th>
+                        <th onclick="setOtdSort('goals')" class="${thCls('goals')}" title="Sortera på flest mål">Totalt mål ${sortKey === 'goals' ? '▼' : ''}</th>
+                        <th onclick="setOtdSort('avg')" class="${thCls('avg')}" title="Sortera på högst målsnitt">Målsnitt ${sortKey === 'avg' ? '▼' : ''}</th>
+                        <th onclick="setOtdSort('att')" class="${thCls('att', 'text-right')}" title="Sortera på högst publiksnitt">Publiksnitt ${sortKey === 'att' ? '▼' : ''}</th>
+                    </tr>`;
+
+                // 3. Bygg klickbar Topp 3-remsa överst i tabellen
+                const makeTopPills = (list, unitFn) => list.map((d, i) => `
+                    <button onclick="openOnThisDayModal('${d.mmdd}')" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-indigo-200 hover:bg-indigo-600 hover:text-white text-xs font-bold text-slate-800 shadow-sm transition-colors cursor-pointer">
+                        <span class="text-indigo-500 font-black">${i + 1}.</span>
+                        <span>${formatSwedishDateLabel(d.mm, d.dd)}</span>
+                        <span class="opacity-75 font-mono">(${unitFn(d)})</span>
+                    </button>`).join('');
+
+                const top3RowHTML = allRows.length > 0 ? `
+                    <tr class="bg-indigo-50/80 border-b-2 border-indigo-200">
+                        <td colspan="7" class="px-4 py-3">
+                            <div class="flex flex-wrap items-center justify-between gap-3">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="text-xs font-extrabold uppercase tracking-wider text-indigo-900">🏆 Topp 3 Matcher:</span>
+                                    ${makeTopPills(top3Matches, d => d.matches.length + ' m')}
+                                </div>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="text-xs font-extrabold uppercase tracking-wider text-rose-900">⚽ Topp 3 Mål:</span>
+                                    ${makeTopPills(top3Goals, d => d.totalGoals + ' mål')}
+                                </div>
+                            </div>
+                        </td>
+                    </tr>` : '';
+
+                const perspRowHTML = `
+                    <tr class="bg-slate-50 border-b-2 border-slate-200">
+                        <td colspan="7" class="p-3">
+                            ${typeof window.getPerspectiveQuickBarHTML === 'function' ? window.getPerspectiveQuickBarHTML() : ''}
+                        </td>
+                    </tr>`;
+
+                bodyHTML = perspRowHTML + (rows.length === 0
+                    ? `<tr><td colspan="7" class="px-4 py-8 text-center text-slate-500 font-bold">Inga matcher spelade denna månad.</td></tr>`
+                    : top3RowHTML + rows.map((d, idx) => {
+                        let sInfo = getSwedishSeasonInfo(d.mm, d.dd);
+                        let label = formatSwedishDateLabel(d.mm, d.dd);
+                        return `
+                        <tr onclick="openOnThisDayModal('${d.mmdd}')" class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för att öppna historik för ${label}">
+                            <td class="px-4 py-3 font-bold text-slate-800 hover:text-blue-600">${label}</td>
+                            <td class="px-4 py-3 text-center text-xs font-semibold">${sInfo.icon} ${sInfo.label}</td>
+                            <td class="px-4 py-3 text-center text-slate-600">${d.seasons.size}</td>
+                            <td class="px-4 py-3 text-center font-black text-indigo-700 bg-indigo-50/30">${d.matches.length}</td>
+                            <td class="px-4 py-3 text-center font-bold text-slate-700">${d.totalGoals}</td>
+                            <td class="px-4 py-3 text-center text-xs text-slate-600">${(d.totalGoals / d.matches.length).toFixed(2)}</td>
+                            <td class="px-4 py-3 text-right text-xs font-mono text-slate-600">${d.attendanceMatches > 0 ? Math.round(d.totalAttendance / d.attendanceMatches).toLocaleString('sv-SE') : '-'}</td>
+                        </tr>`;
+                    }).join(''));
+
+                // Fyll rullistorna (Årtionde, År, Lag) direkt efter att tabellen ritats ut i DOM:en
+                setTimeout(() => {
+                    if (typeof window.populatePerspectiveSelectors === 'function') {
+                        window.populatePerspectiveSelectors();
+                    }
+                }, 0);
+
+                    // ==========================================
+            // ⏳ FÖRSTA & SISTA MÅL (MILSTOLPAR)
+            // ==========================================
+            } else if (view === 'first_last_goals') {
+                const subView = document.getElementById('first-last-subview')?.value || 'last_goal_season';
+
+                // Hjälpare: Tvätta och formatera minut/tid (hanterar "7:32", Excels "07:32:00" och "90+3")
+                const parseGoalTime = (g, idx) => {
+                    let raw = g.min ?? g.minut ?? g.Minut ?? g.Min ?? g.tid ?? g.Tid ?? g.m ?? '';
+                    let s = String(raw).trim();
+                    if (!s || s === '-' || s.toLowerCase() === 'nan') {
+                        return { display: '-', sortVal: 999 + idx * 0.0001 };
+                    }
+
+                    // Hantera Excel-tid t.ex. "07:32:00" -> "7:32"
+                    if (/^\\d{1,2}:\\d{2}:\\d{2}$/.test(s)) {
+                        let p = s.split(':');
+                        let mNum = parseInt(p[0], 10);
+                        let secNum = parseInt(p[1], 10);
+                        return {
+                            display: `${mNum}:${String(secNum).padStart(2, '0')}`,
+                            sortVal: mNum + (secNum / 60) + idx * 0.00001
+                        };
+                    }
+
+                    // Hantera "7:32" direkt
+                    if (/^\\d{1,2}:\\d{2}$/.test(s)) {
+                        let p = s.split(':');
+                        let mNum = parseInt(p[0], 10);
+                        let secNum = parseInt(p[1], 10);
+                        return {
+                            display: `${mNum}:${String(secNum).padStart(2, '0')}`,
+                            sortVal: mNum + (secNum / 60) + idx * 0.00001
+                        };
+                    }
+
+                    // Hantera vanlig minut eller övertid (t.ex. "90+3" eller "45")
+                    let cleanMin = s.replace("'", "").trim();
+                    let parts = cleanMin.split('+');
+                    let base = parseInt(parts[0], 10);
+                    let extra = parts[1] ? parseInt(parts[1], 10) : 0;
+                    if (isNaN(base)) return { display: s, sortVal: 999 + idx * 0.0001 };
+
+                    return {
+                        display: `${cleanMin}'`,
+                        sortVal: base + (isNaN(extra) ? 0 : extra * 0.01) + idx * 0.00001
+                    };
+                };
+
+                // Hjälpare: Hämta målskyttar för ett lag (eller båda om teamFilter === null)
+                const extractGoals = (m, teamFilter = null) => {
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (!Array.isArray(goals)) return [];
+                    let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                    let bLag = m.Bortalag || m.Bortalag_Org || '';
+
+                    return goals.map((g, idx) => {
+                        let gLag = g.lag || g.Lag || '';
+                        if (gLag === 'H') gLag = hLag;
+                        if (gLag === 'B') gLag = bLag;
+
+                        let rawS = String(g.skytt || g.Spelare || 'Okänd').trim();
+                        let cleanS = typeof window.formatPersonName === 'function'
+                            ? window.formatPersonName(rawS)
+                            : rawS.split('(')[0].trim();
+                        // Ta bort eventuella kvarlämnade tomma parenteser "()"
+                        cleanS = cleanS.replace(/\\(\\s*\\)/g, '').trim();
+
+                        let tObj = parseGoalTime(g, idx);
+                        return {
+                            lag: gLag,
+                            skytt: cleanS,
+                            min: tObj.display,
+                            minSort: tObj.sortVal,
+                            not: g.not || ''
+                        };
+                    }).filter(g => !teamFilter || g.lag === teamFilter);
+                };
+
+                // 1. Sortera alla giltiga matcher kronologiskt (äldst -> nyast)
+                const validMatches = MATCH_DATA
+                    .filter(m => m && !(m.Annullerad && !window.forceIncludeAnnulled))
+                    .map(m => ({
+                        m,
+                        datum: String(m.Datum || m.Matchdatum || '').substring(0, 10),
+                        sasong: typeof getSeasonName === 'function' ? getSeasonName(m.Säs || m.Säsong) : String(m.Säsong || m.År || ''),
+                        hm: parseInt(m.HM, 10),
+                        bm: parseInt(m.BM, 10)
+                    }))
+                    .filter(x => x.datum.length >= 10 && !isNaN(x.hm) && !isNaN(x.bm))
+                    .sort((a, b) => a.datum.localeCompare(b.datum));
+
+                // 2. Bygg säsongsöversikt & enkel tabell (för seriesegrare, nykomlingar, degraderade)
+                const seasonOrder = [];
+                const seasonTeams = {};   // { sasong: Set(lag) }
+                const seasonTable = {};   // { sasong: { lag: { p, gm, im } } }
+
+                validMatches.forEach(({ m, datum, sasong, hm, bm }) => {
+                    if (!seasonTeams[sasong]) {
+                        seasonTeams[sasong] = new Set();
+                        seasonTable[sasong] = {};
+                        seasonOrder.push(sasong);
+                    }
+                    let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                    let bLag = m.Bortalag || m.Bortalag_Org || '';
+                    let yr = parseInt(datum.substring(0, 4), 10) || 2000;
+                    let winPts = yr >= 1990 ? 3 : 2;
+
+                    [hLag, bLag].forEach(lag => {
+                        if (!lag) return;
+                        seasonTeams[sasong].add(lag);
+                        if (!seasonTable[sasong][lag]) seasonTable[sasong][lag] = { lag, p: 0, gm: 0, im: 0 };
+                    });
+                    if (hLag && bLag) {
+                        seasonTable[sasong][hLag].gm += hm; seasonTable[sasong][hLag].im += bm;
+                        seasonTable[sasong][bLag].gm += bm; seasonTable[sasong][bLag].im += hm;
+                        if (hm > bm) seasonTable[sasong][hLag].p += winPts;
+                        else if (bm > hm) seasonTable[sasong][bLag].p += winPts;
+                        else { seasonTable[sasong][hLag].p += 1; seasonTable[sasong][bLag].p += 1; }
+                    }
+                });
+
+                const getSortedTable = (sas) => Object.values(seasonTable[sas] || {})
+                    .sort((a, b) => b.p - a.p || (b.gm - b.im) - (a.gm - a.im) || b.gm - a.gm);
+
+                // Hjälpare: Hitta sista målet (jämför alla matcher på samma sista mål-datum)
+                const findLastGoalEvent = (matchList, teamFilter = null) => {
+                    let lastScoringDate = null;
+                    let candidates = [];
+
+                    for (let i = matchList.length - 1; i >= 0; i--) {
+                        const item = matchList[i];
+                        if (lastScoringDate && item.datum < lastScoringDate) break;
+
+                        const { m, hm, bm } = item;
+                        let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                        let bLag = m.Bortalag || m.Bortalag_Org || '';
+
+                        if (teamFilter) {
+                            let teamGoals = (teamFilter === hLag) ? hm : (teamFilter === bLag ? bm : 0);
+                            if (teamGoals <= 0) continue;
+                        } else if (hm + bm <= 0) {
+                            continue;
+                        }
+
+                        lastScoringDate = item.datum;
+                        let goals = extractGoals(m, teamFilter);
+                        if (goals.length > 0) {
+                            goals.forEach(g => candidates.push({ ...item, goal: g }));
+                        } else {
+                            candidates.push({ ...item, goal: { lag: teamFilter || '-', skytt: 'Uppgift saknas', min: '-', minSort: 999 } });
+                        }
+                    }
+
+                    if (candidates.length === 0) return null;
+
+                    // Sortera på senaste minut (okända minuter >= 999 behandlas som -1 så kända minuter alltid vinner)
+                    candidates.sort((a, b) => {
+                        let sA = a.goal.minSort >= 999 ? -1 : a.goal.minSort;
+                        let sB = b.goal.minSort >= 999 ? -1 : b.goal.minSort;
+                        return sB - sA;
+                    });
+                    return candidates[0];
+                };
+
+                // Hjälpare: Hitta första målet (jämför alla matcher på samma första mål-datum)
+                const findFirstGoalEvent = (matchList, teamFilter = null) => {
+                    let firstScoringDate = null;
+                    let candidates = [];
+
+                    for (let i = 0; i < matchList.length; i++) {
+                        const item = matchList[i];
+                        if (firstScoringDate && item.datum > firstScoringDate) break;
+
+                        const { m, hm, bm } = item;
+                        let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                        let bLag = m.Bortalag || m.Bortalag_Org || '';
+
+                        if (teamFilter) {
+                            let teamGoals = (teamFilter === hLag) ? hm : (teamFilter === bLag ? bm : 0);
+                            if (teamGoals <= 0) continue;
+                        } else if (hm + bm <= 0) {
+                            continue;
+                        }
+
+                        firstScoringDate = item.datum;
+                        let goals = extractGoals(m, teamFilter);
+                        if (goals.length > 0) {
+                            goals.forEach(g => candidates.push({ ...item, goal: g }));
+                        } else {
+                            candidates.push({ ...item, goal: { lag: teamFilter || '-', skytt: 'Uppgift saknas', min: '-', minSort: 999 } });
+                        }
+                    }
+
+                    if (candidates.length === 0) return null;
+                    candidates.sort((a, b) => a.goal.minSort - b.goal.minSort);
+                    return candidates[0];
+                };
+
+                let rows = [];
+                let col1Header = 'Säsong';
+
+                if (subView === 'last_goal_season') {
+                    col1Header = 'Säsong';
+                    [...seasonOrder].reverse().forEach(sas => {
+                        let sMatches = validMatches.filter(x => x.sasong === sas);
+                        let ev = findLastGoalEvent(sMatches, null);
+                        if (ev) rows.push({ col1: sas, lag: ev.goal.lag, ...ev });
+                    });
+
+                } else if (subView === 'last_goal_champ') {
+                    col1Header = 'Säsong';
+                    [...seasonOrder].reverse().forEach(sas => {
+                        let tbl = getSortedTable(sas);
+                        if (!tbl.length) return;
+                        let champ = tbl[0].lag;
+                        let sMatches = validMatches.filter(x => x.sasong === sas && ((x.m.Hemmalag || x.m.Hemmalag_Org) === champ || (x.m.Bortalag || x.m.Bortalag_Org) === champ));
+                        let ev = findLastGoalEvent(sMatches, champ);
+                        if (ev) rows.push({ col1: sas, lag: champ, ...ev });
+                    });
+
+                } else if (subView === 'last_goal_relegated') {
+                    col1Header = 'Säsong';
+                    for (let idx = seasonOrder.length - 2; idx >= 0; idx--) {
+                        let sas = seasonOrder[idx];
+                        let nextSas = seasonOrder[idx + 1];
+                        let tbl = getSortedTable(sas);
+                        let halfIdx = Math.floor(tbl.length / 2);
+
+                        tbl.forEach((t, rankIdx) => {
+                            // Saknas nästa säsong + undre halvan = degraderad
+                            if (rankIdx >= halfIdx && !seasonTeams[nextSas].has(t.lag)) {
+                                let sMatches = validMatches.filter(x => x.sasong === sas && ((x.m.Hemmalag || x.m.Hemmalag_Org) === t.lag || (x.m.Bortalag || x.m.Bortalag_Org) === t.lag));
+                                let ev = findLastGoalEvent(sMatches, t.lag);
+                                if (ev) rows.push({ col1: sas, lag: t.lag, ...ev });
+                            }
+                        });
+                    }
+
+                } else if (subView === 'last_goal_team') {
+                    col1Header = 'Säsong';
+                    let allTeams = Array.from(new Set(validMatches.flatMap(x => [x.m.Hemmalag || x.m.Hemmalag_Org, x.m.Bortalag || x.m.Bortalag_Org]).filter(Boolean)));
+                    allTeams.forEach(lag => {
+                        let tMatches = validMatches.filter(x => (x.m.Hemmalag || x.m.Hemmalag_Org) === lag || (x.m.Bortalag || x.m.Bortalag_Org) === lag);
+                        let ev = findLastGoalEvent(tMatches, lag);
+                        if (ev) rows.push({ col1: ev.sasong, lag, ...ev });
+                    });
+                    // Äldsta "sista målet" överst (eller byt a/b för senaste först)
+                    rows.sort((a, b) => a.datum.localeCompare(b.datum));
+
+                } else if (subView === 'first_goal_team') {
+                    col1Header = 'Debutsäsong';
+                    let allTeams = Array.from(new Set(validMatches.flatMap(x => [x.m.Hemmalag || x.m.Hemmalag_Org, x.m.Bortalag || x.m.Bortalag_Org]).filter(Boolean)));
+                    allTeams.forEach(lag => {
+                        let tMatches = validMatches.filter(x => (x.m.Hemmalag || x.m.Hemmalag_Org) === lag || (x.m.Bortalag || x.m.Bortalag_Org) === lag);
+                        let ev = findFirstGoalEvent(tMatches, lag);
+                        if (ev) rows.push({ col1: ev.sasong, lag, ...ev });
+                    });
+                    rows.sort((a, b) => b.datum.localeCompare(a.datum)); // Nyaste debutanter överst
+
+                } else if (subView === 'first_goal_newcomer') {
+                    col1Header = 'Säsong';
+                    for (let idx = seasonOrder.length - 1; idx >= 1; idx--) {
+                        let sas = seasonOrder[idx];
+                        let prevSas = seasonOrder[idx - 1];
+                        seasonTeams[sas].forEach(lag => {
+                            if (!seasonTeams[prevSas].has(lag)) {
+                                let sMatches = validMatches.filter(x => x.sasong === sas && ((x.m.Hemmalag || x.m.Hemmalag_Org) === lag || (x.m.Bortalag || x.m.Bortalag_Org) === lag));
+                                let ev = findFirstGoalEvent(sMatches, lag);
+                                if (ev) rows.push({ col1: sas, lag, ...ev });
+                            }
+                        });
+                    }
+                } else if (subView === 'first_goal_season') {
+                    col1Header = 'Säsong';
+                    [...seasonOrder].reverse().forEach(sas => {
+                        let sMatches = validMatches.filter(x => x.sasong === sas);
+                        let ev = findFirstGoalEvent(sMatches, null);
+                        if (ev) rows.push({ col1: sas, lag: ev.goal.lag, ...ev });
+                    });
+                } else if (subView === 'first_goal_champ') {
+                    col1Header = 'Säsong';
+                    [...seasonOrder].reverse().forEach(sas => {
+                        let tbl = getSortedTable(sas);
+                        if (!tbl.length) return;
+                        let champ = tbl[0].lag;
+                        let sMatches = validMatches.filter(x => x.sasong === sas && ((x.m.Hemmalag || x.m.Hemmalag_Org) === champ || (x.m.Bortalag || x.m.Bortalag_Org) === champ));
+                        let ev = findFirstGoalEvent(sMatches, champ);
+                        if (ev) rows.push({ col1: sas, lag: champ, ...ev });
+                    });
+                }
+
+                // 3. Rendera tabellen
+                headHTML = `
+                    <tr>
+                        <th class="px-4 py-3 text-left">${col1Header}</th>
+                        <th class="px-4 py-3 text-left">Datum</th>
+                        <th class="px-4 py-3 text-left">Lag</th>
+                        <th class="px-4 py-3 text-left font-extrabold text-white bg-indigo-600 rounded-t-sm">Målskytt</th>
+                        <th class="px-4 py-3 text-center">Minut</th>
+                        <th class="px-4 py-3 text-left">Match & Resultat</th>
+                    </tr>`;
+
+                bodyHTML = rows.length === 0
+                    ? `<tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 font-bold">Ingen data hittades för detta val.</td></tr>`
+                    : rows.map((r, idx) => {
+                        let mId = r.m.Match_ID || r.m.Matchnr || '';
+                        let clickAttr = mId ? `onclick="openMatchDetailsModal('${mId}')"` : '';
+                        let matchTxt = `${r.m.Hemmalag_Org || r.m.Hemmalag} – ${r.m.Bortalag_Org || r.m.Bortalag} (${r.hm}–${r.bm})`;
+                        return `
+                        <tr ${clickAttr} class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för matchfakta">
+                            <td class="px-4 py-3 text-xs font-semibold text-slate-600">${r.col1}</td>
+                            <td class="px-4 py-3 font-mono text-xs text-slate-500">${r.datum}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800">${r.lag || '-'}</td>
+                            <td class="px-4 py-3 font-black text-indigo-700 bg-indigo-50/30">${r.goal.skytt}</td>
+                            <td class="px-4 py-3 text-center font-mono text-xs font-bold text-slate-700">${r.goal.min}</td>
+                            <td class="px-4 py-3 text-xs text-slate-600">${matchTxt}</td>
+                        </tr>`;
+                    }).join('');
+
+                    // ==========================================
+            // 🚫🛡️ MÅLLÖSA MATCHER & HÅLLNA NOLLOR (LAG – TOTALT & PER SÄSONG)
+            // ==========================================
+            } else if (view === 'team_zero_stats') {
+                // Läs valda filter
+                const mode = window._zeroStatsMode || 'total';         // 'total' | 'season' | 'decade'
+                const sortBy = window._zeroStatsSort || 'fail_pct';    // 'fail_cnt' | 'fail_pct' | 'cs_cnt' | 'cs_pct'
+                const selectedSeason = window._zeroStatsSeason || 'ALL';
+                const selectedDecade = window._zeroStatsDecade || 'ALL';
+
+                // Tvinga fram globala Hemma/Borta-filtret (även om MASTER UI-RESET råkat dölja det)
+                const locEl = document.getElementById('event-location-filter');
+                if (locEl) {
+                    locEl.classList.remove('hidden');
+                    locEl.style.display = 'inline-block';
+                }
+                const locFilter = locEl ? locEl.value : (window.current_event_location || 'all');
+
+                const statsMap = {};
+                const allSeasonsSet = new Set();
+                const allDecadesSet = new Set();
+
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                    const hm = parseInt(m.HM, 10);
+                    const bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return;
+
+                    const sasLabel = typeof getSeasonName === 'function'
+                        ? getSeasonName(m.Säs || m.Säsong)
+                        : String(m.Säsong || m.År || '-').trim();
+                    allSeasonsSet.add(sasLabel);
+
+                    // Räkna ut årtionde utifrån matchdatum / år
+                    const matchYear = parseInt(String(m.Datum || m.Matchdatum || m.År || m.Säsong || '').substring(0, 4), 10);
+                    const decadeNum = !isNaN(matchYear) ? Math.floor(matchYear / 10) * 10 : null;
+                    const decadeLabel = decadeNum ? `${decadeNum}-talet` : 'Okänt';
+                    if (decadeNum) allDecadesSet.add(decadeNum);
+
+                    // Filtrera på vald säsong eller valt årtionde
+                    if (mode === 'season' && selectedSeason !== 'ALL' && sasLabel !== selectedSeason) return;
+                    if (mode === 'decade' && selectedDecade !== 'ALL' && String(decadeNum) !== String(selectedDecade)) return;
+
+                    const registerTeam = (teamName, goalsFor, goalsAgainst) => {
+                        if (!teamName) return;
+                        let periodLabel = 'Totalt';
+                        let key = teamName;
+
+                        if (mode === 'season') {
+                            periodLabel = sasLabel;
+                            key = `${teamName}|||${sasLabel}`;
+                        } else if (mode === 'decade') {
+                            periodLabel = decadeLabel;
+                            key = `${teamName}|||${decadeLabel}`;
+                        }
+
+                        if (!statsMap[key]) {
+                            statsMap[key] = {
+                                team: teamName,
+                                period: periodLabel,
+                                matches: 0,
+                                failed: 0,
+                                cleanSheets: 0
+                            };
+                        }
+                        statsMap[key].matches += 1;
+                        if (goalsFor === 0) statsMap[key].failed += 1;
+                        if (goalsAgainst === 0) statsMap[key].cleanSheets += 1;
+                    };
+
+                    // Respektera det globala Hemma/Borta-filtret
+                    if (locFilter === 'all' || locFilter === 'home') {
+                        registerTeam(m.Hemmalag, hm, bm);
+                    }
+                    if (locFilter === 'all' || locFilter === 'away') {
+                        registerTeam(m.Bortalag, bm, hm);
+                    }
+                });
+
+                let rows = Object.values(statsMap).map(r => ({
+                    ...r,
+                    failPct: r.matches > 0 ? (r.failed / r.matches) * 100 : 0,
+                    csPct: r.matches > 0 ? (r.cleanSheets / r.matches) * 100 : 0
+                }));
+
+                // Summera KPI på hela underlaget (före ev. Topp 100-kapning)
+                const totLagMatcher = rows.reduce((acc, r) => acc + r.matches, 0);
+                const totFailed = rows.reduce((acc, r) => acc + r.failed, 0);
+                const totCleanSheets = rows.reduce((acc, r) => acc + r.cleanSheets, 0);
+                const totFailPct = totLagMatcher > 0 ? ((totFailed / totLagMatcher) * 100).toFixed(1) : '0.0';
+                const totCsPct = totLagMatcher > 0 ? ((totCleanSheets / totLagMatcher) * 100).toFixed(1) : '0.0';
+
+                const kpiHtml = locFilter === 'all'
+                    ? `<div class="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-slate-700" title="Totalt antal nollor (mållösa laginsatser / hållna nollor) i urvalet">
+                           <span class="font-bold text-slate-500 uppercase text-[10px]">Nollor:</span>
+                           <span class="font-black text-slate-800">${totFailed.toLocaleString('sv-SE')} st</span>
+                           <span class="text-slate-400">(${totFailPct}%)</span>
+                       </div>`
+                    : `<div class="inline-flex items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-slate-700">
+                           <span><span class="font-bold text-rose-600">Mållösa:</span> <b>${totFailed.toLocaleString('sv-SE')}</b> (${totFailPct}%)</span>
+                           <span class="text-slate-300">|</span>
+                           <span><span class="font-bold text-emerald-600">Nollor:</span> <b>${totCleanSheets.toLocaleString('sv-SE')}</b> (${totCsPct}%)</span>
+                       </div>`;
+
+                // Sortera utifrån valt mått
+                rows.sort((a, b) => {
+                    if (sortBy === 'fail_cnt') return b.failed - a.failed || b.failPct - a.failPct;
+                    if (sortBy === 'fail_pct') return b.failPct - a.failPct || b.failed - a.failed;
+                    if (sortBy === 'cs_cnt') return b.cleanSheets - a.cleanSheets || b.csPct - a.csPct;
+                    if (sortBy === 'cs_pct') return b.csPct - a.csPct || b.cleanSheets - a.cleanSheets;
+                    return b.matches - a.matches;
+                });
+
+                // Begränsa till topp 100 när alla säsonger eller alla årtionden visas samtidigt
+                if ((mode === 'season' && selectedSeason === 'ALL') || (mode === 'decade' && selectedDecade === 'ALL')) {
+                    rows = rows.slice(0, 100);
+                }
+
+                // Bygg säsongslista (nyast först) och årtiondelista (nyast först)
+                const seasonOptions = Array.from(allSeasonsSet)
+                    .sort((a, b) => b.localeCompare(a))
+                    .map(s => `<option value="${s}" ${selectedSeason === s ? 'selected' : ''}>${s}</option>`)
+                    .join('');
+
+                const decadeOptions = Array.from(allDecadesSet)
+                    .sort((a, b) => b - a)
+                    .map(d => `<option value="${d}" ${String(selectedDecade) === String(d) ? 'selected' : ''}>${d}-talet</option>`)
+                    .join('');
+
+                // Trigga omritning direkt via window.renderEventRecords()
+                window.updateZeroStatsFilter = function(newMode, newSort, newSeason, newDecade) {
+                    if (newMode !== null) window._zeroStatsMode = newMode;
+                    if (newSort !== null) window._zeroStatsSort = newSort;
+                    if (newSeason !== null) window._zeroStatsSeason = newSeason;
+                    if (newDecade !== null) window._zeroStatsDecade = newDecade;
+                    if (typeof window.renderEventRecords === 'function') {
+                        window.renderEventRecords();
+                    }
+                };
+
+                const showPeriodCol = (mode === 'season' || mode === 'decade');
+                const periodColTitle = mode === 'season' ? 'Säsong' : 'Årtionde';
+                const colSpan = showPeriodCol ? 8 : 7;
+
+                const filterBar = `
+                    <tr class="bg-slate-50 border-b border-slate-200">
+                        <td colspan="${colSpan}" class="px-4 py-2.5">
+                            <div class="flex flex-wrap items-center gap-3 text-xs">
+                                <div class="flex items-center gap-1.5">
+                                    <span class="font-bold text-slate-600 uppercase">Nivå:</span>
+                                    <select onchange="window.updateZeroStatsFilter(this.value, null, null, null)" class="border border-slate-300 rounded px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer">
+                                        <option value="total" ${mode === 'total' ? 'selected' : ''}>Totalt (alla säsonger)</option>
+                                        <option value="season" ${mode === 'season' ? 'selected' : ''}>Per säsong</option>
+                                        <option value="decade" ${mode === 'decade' ? 'selected' : ''}>Per årtionde</option>
+                                    </select>
+                                </div>
+                                ${mode === 'season' ? `
+                                <div class="flex items-center gap-1.5">
+                                    <span class="font-bold text-slate-600 uppercase">Säsong:</span>
+                                    <select onchange="window.updateZeroStatsFilter(null, null, this.value, null)" class="border border-slate-300 rounded px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer">
+                                        <option value="ALL" ${selectedSeason === 'ALL' ? 'selected' : ''}>Bästa säsonger (Topp 100)</option>
+                                        ${seasonOptions}
+                                    </select>
+                                </div>` : ''}
+                                ${mode === 'decade' ? `
+                                <div class="flex items-center gap-1.5">
+                                    <span class="font-bold text-slate-600 uppercase">Årtionde:</span>
+                                    <select onchange="window.updateZeroStatsFilter(null, null, null, this.value)" class="border border-slate-300 rounded px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer">
+                                        <option value="ALL" ${selectedDecade === 'ALL' ? 'selected' : ''}>Bästa årtionden (Topp 100)</option>
+                                        ${decadeOptions}
+                                    </select>
+                                </div>` : ''}
+                                <div class="flex flex-wrap items-center gap-3 ml-auto">
+                                    ${kpiHtml}
+                                    <div class="flex items-center gap-1.5">
+                                        <span class="font-bold text-slate-600 uppercase">Sortera efter:</span>
+                                        <select onchange="window.updateZeroStatsFilter(null, this.value, null, null)" class="border border-slate-300 rounded px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer">
+                                            <option value="fail_pct" ${sortBy === 'fail_pct' ? 'selected' : ''}>Högst andel mållösa (%)</option>
+                                            <option value="fail_cnt" ${sortBy === 'fail_cnt' ? 'selected' : ''}>Flest mållösa matcher (st)</option>
+                                            <option value="cs_pct" ${sortBy === 'cs_pct' ? 'selected' : ''}>Högst andel hållna nollor (%)</option>
+                                            <option value="cs_cnt" ${sortBy === 'cs_cnt' ? 'selected' : ''}>Flest hållna nollor (st)</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </div>
+                        </td>
+                    </tr>`;
+
+                headHTML = `
+                    ${filterBar}
+                    <tr class="bg-slate-50 text-slate-700 border-b border-slate-200">
+                        <th class="px-4 py-3 w-12 text-center">#</th>
+                        <th class="px-4 py-3 text-left">Lag</th>
+                        ${showPeriodCol ? `<th class="px-4 py-3 text-center">${periodColTitle}</th>` : ''}
+                        <th class="px-4 py-3 text-center">Matcher</th>
+                        <th class="px-4 py-3 text-center font-bold text-rose-700 bg-rose-50/70">Mållösa (st)</th>
+                        <th class="px-4 py-3 text-center font-bold text-rose-700 bg-rose-50/70">Andel mållösa</th>
+                        <th class="px-4 py-3 text-center font-bold text-emerald-700 bg-emerald-50/70">Hållna nollor (st)</th>
+                        <th class="px-4 py-3 text-center font-bold text-emerald-700 bg-emerald-50/70">Andel nollor</th>
+                    </tr>`;
+
+                bodyHTML = rows.length === 0
+                    ? `<tr><td colspan="${colSpan}" class="px-4 py-8 text-center text-slate-500 font-bold">Inga matcher hittades.</td></tr>`
+                    : rows.map((r, idx) => `
+                        <tr class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/50 transition-colors">
+                            <td class="px-4 py-3 text-center font-bold text-slate-400">${idx + 1}</td>
+                            <td class="px-4 py-3 font-bold text-slate-800">${r.team}</td>
+                            ${showPeriodCol ? `<td class="px-4 py-3 text-center text-xs font-semibold text-slate-600">${r.period}</td>` : ''}
+                            <td class="px-4 py-3 text-center text-slate-600">${r.matches}</td>
+                            <td class="px-4 py-3 text-center font-black text-rose-600 bg-rose-50/20">${r.failed}</td>
+                            <td class="px-4 py-3 text-center font-semibold text-rose-700 bg-rose-50/20">${r.failPct.toFixed(1)}%</td>
+                            <td class="px-4 py-3 text-center font-black text-emerald-600 bg-emerald-50/20">${r.cleanSheets}</td>
+                            <td class="px-4 py-3 text-center font-semibold text-emerald-700 bg-emerald-50/20">${r.csPct.toFixed(1)}%</td>
+                        </tr>`).join('');
+
+                    // ==========================================
+            // 🏁 SISTA OMGÅNGEN: SPECIALMÖTEN
+            // ==========================================
+            } else if (view === 'last_round_specials') {
+                const mode = window._lastRoundMode || 'top2'; // 'top2' | 'bottom2' | 'champ_vs_rel'
+                const seasonsMap = {};
+
+                // 1. Gruppera alla giltiga matcher per säsong
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+                    let hm = parseInt(m.HM, 10);
+                    let bm = parseInt(m.BM, 10);
+                    if (isNaN(hm) || isNaN(bm)) return;
+
+                    let sKey = typeof getSeasonName === 'function'
+                        ? getSeasonName(m.Säs || m.Säsong)
+                        : String(m.Säs || m.Säsong || String(m.Datum || m.Matchdatum || '').substring(0, 4));
+                    if (!sKey) return;
+
+                    if (!seasonsMap[sKey]) seasonsMap[sKey] = [];
+                    seasonsMap[sKey].push(m);
+                });
+
+                const hits = { top2: [], bottom2: [], champ_vs_rel: [] };
+
+                // 2. Beräkna sluttabell & identifiera sista omgången per säsong
+                Object.entries(seasonsMap).forEach(([sKey, sMatches]) => {
+                    if (sMatches.length < 20) return; // Hoppa över ofullständiga/påbörjade säsonger
+
+                    // Avgör poängsystem (2p före 1990, 3p från 1990)
+                    let yrMatch = String(sKey).match(/\\d{4}/);
+                    let startYear = yrMatch ? parseInt(yrMatch[0], 10) : 2000;
+                    let winPts = startYear >= 1990 ? 3 : 2;
+
+                    const table = {};
+                    let maxRound = 0;
+                    let maxDate = '';
+
+                    sMatches.forEach(m => {
+                        let h = m.Hemmalag || m.Hemmalag_Org || '';
+                        let b = m.Bortalag || m.Bortalag_Org || '';
+                        let hm = parseInt(m.HM, 10) || 0;
+                        let bm = parseInt(m.BM, 10) || 0;
+
+                        if (!table[h]) table[h] = { team: h, p: 0, gf: 0, ga: 0, m: 0 };
+                        if (!table[b]) table[b] = { team: b, p: 0, gf: 0, ga: 0, m: 0 };
+
+                        table[h].m++; table[b].m++;
+                        table[h].gf += hm; table[h].ga += bm;
+                        table[b].gf += bm; table[b].ga += hm;
+
+                        if (hm > bm) table[h].p += winPts;
+                        else if (bm > hm) table[b].p += winPts;
+                        else { table[h].p += 1; table[b].p += 1; }
+
+                        let rNum = parseInt(m.Omgång ?? m.Omg ?? m.Runda ?? 0, 10);
+                        if (!isNaN(rNum) && rNum > maxRound) maxRound = rNum;
+
+                        let dStr = String(m.Datum || m.Matchdatum || '').substring(0, 10);
+                        if (dStr && dStr > maxDate) maxDate = dStr;
+                    });
+
+                    // Sortera sluttabellen (Poäng -> Målskillnad -> Gjorda mål)
+                    const sortedTable = Object.values(table).sort((a, b) =>
+                        b.p - a.p || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf
+                    );
+                    const totalTeams = sortedTable.length;
+                    if (totalTeams < 4) return;
+
+                    const posMap = {};
+                    sortedTable.forEach((row, idx) => { posMap[row.team] = idx + 1; });
+
+                    // Plocka ut matcherna i sista omgången (primärt via maxRound, annars maxDate)
+                    const lastRoundMatches = sMatches.filter(m => {
+                        if (maxRound > 0) {
+                            return parseInt(m.Omgång ?? m.Omg ?? m.Runda ?? 0, 10) === maxRound;
+                        }
+                        return String(m.Datum || m.Matchdatum || '').substring(0, 10) === maxDate;
+                    });
+
+                    // Klassificera specialmötena
+                    lastRoundMatches.forEach(m => {
+                        let h = m.Hemmalag || m.Hemmalag_Org || '';
+                        let b = m.Bortalag || m.Bortalag_Org || '';
+                        let pH = posMap[h];
+                        let pB = posMap[b];
+                        if (!pH || !pB) return;
+
+                        let item = {
+                            season: sKey,
+                            sortYear: startYear,
+                            round: maxRound > 0 ? maxRound : '-',
+                            date: String(m.Datum || m.Matchdatum || '').substring(0, 10),
+                            home: m.Hemmalag_Org || m.Hemmalag,
+                            away: m.Bortalag_Org || m.Bortalag,
+                            hm: parseInt(m.HM, 10),
+                            bm: parseInt(m.BM, 10),
+                            posH: pH,
+                            posB: pB,
+                            totalTeams: totalTeams,
+                            matchId: m.Match_ID || m.Matchnr || ''
+                        };
+
+                        // 1:an mot 2:an
+                        if ((pH === 1 && pB === 2) || (pH === 2 && pB === 1)) {
+                            hits.top2.push(item);
+                        }
+                        // De två sista lagen mot varandra (plats N och N-1)
+                        if (pH >= totalTeams - 1 && pB >= totalTeams - 1) {
+                            hits.bottom2.push(item);
+                        }
+                        // Seriesegraren (1:an) mot ett av de två sista lagen
+                        if ((pH === 1 && pB >= totalTeams - 1) || (pB === 1 && pH >= totalTeams - 1)) {
+                            hits.champ_vs_rel.push(item);
+                        }
+                    });
+                });
+
+                // Sortera nyast säsong först
+                Object.keys(hits).forEach(k => hits[k].sort((a, b) => b.sortYear - a.sortYear));
+                const activeList = hits[mode] || [];
+
+                // 3. Bygg tabellhuvud & flik-rad för de tre kategorierna
+                headHTML = `
+                    <tr>
+                        <th class="px-4 py-3 text-left">Säsong</th>
+                        <th class="px-4 py-3 text-center">Omg / Datum</th>
+                        <th class="px-4 py-3 text-right">Hemmalag (Slutplats)</th>
+                        <th class="px-4 py-3 text-center">Resultat</th>
+                        <th class="px-4 py-3 text-left">Bortalag (Slutplats)</th>
+                    </tr>`;
+
+                const tabBtn = (key, icon, label, count) => {
+                    const active = mode === key
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100';
+                    return `
+                        <button onclick="setLastRoundMode('${key}')" class="px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${active}">
+                            <span>${icon} ${label}</span>
+                            <span class="px-1.5 py-0.5 rounded-full text-[10px] font-black ${mode === key ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'}">${count}</span>
+                        </button>`;
+                };
+
+                const filterRowHTML = `
+                    <tr class="bg-slate-50 border-b-2 border-slate-200">
+                        <td colspan="5" class="px-4 py-3">
+                            <div class="flex flex-wrap items-center gap-2">
+                                ${tabBtn('top2', '🏆', '1:an mot 2:an', hits.top2.length)}
+                                ${tabBtn('bottom2', '🔻', 'Båda degraderade möts', hits.bottom2.length)}
+                                ${tabBtn('champ_vs_rel', '👑', 'Seriesegrare mot degraderat lag', hits.champ_vs_rel.length)}
+                            </div>
+                        </td>
+                    </tr>`;
+
+                const posBadge = (pos, total) => {
+                    if (pos === 1) return `<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-300">1:a</span>`;
+                    if (pos === 2) return `<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-slate-200 text-slate-700">2:a</span>`;
+                    if (pos >= total - 1) return `<span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">${pos}:a</span>`;
+                    return `<span class="ml-1 text-xs text-slate-400">(${pos}:a)</span>`;
+                };
+
+                bodyHTML = filterRowHTML + (activeList.length === 0
+                    ? `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500 font-bold">Inga sådana möten hittades i den sista omgången.</td></tr>`
+                    : activeList.map((item, idx) => {
+                        let clickAttr = item.matchId ? `onclick="openMatchDetailsModal('${item.matchId}')"` : '';
+                        return `
+                        <tr ${clickAttr} class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för matchfakta">
+                            <td class="px-4 py-3 font-extrabold text-slate-800">${item.season}</td>
+                            <td class="px-4 py-3 text-center text-xs font-mono text-slate-500">Omg ${item.round} · ${item.date}</td>
+                            <td class="px-4 py-3 text-right font-semibold text-slate-800">${item.home} ${posBadge(item.posH, item.totalTeams)}</td>
+                            <td class="px-4 py-3 text-center font-mono font-black text-blue-700 bg-slate-50/80">${item.hm}–${item.bm}</td>
+                            <td class="px-4 py-3 text-left font-semibold text-slate-800">${item.away} ${posBadge(item.posB, item.totalTeams)}</td>
+                        </tr>`;
+                    }).join(''));
+
+                    // ==========================================
+            // ⏱️ MÅL I SAMMA MINUT (EXKL. 45' & 90')
+            // ==========================================
+            } else if (view === 'same_minute_goals') {
+                const events = [];
+
+                MATCH_DATA.forEach(m => {
+                    if (!m || (m.Annullerad && !window.forceIncludeAnnulled)) return;
+
+                    const goals = m.Målskyttar || m.goals || m.Goals || [];
+                    if (!Array.isArray(goals) || goals.length < 2) return;
+
+                    let hLag = m.Hemmalag || m.Hemmalag_Org || '';
+                    let bLag = m.Bortalag || m.Bortalag_Org || '';
+                    let datum = String(m.Datum || m.Matchdatum || '').substring(0, 10);
+                    let sasong = typeof getSeasonName === 'function'
+                        ? getSeasonName(m.Säs || m.Säsong)
+                        : String(m.Säsong || m.År || '').replace(/\\.0$/, '').trim();
+
+                    // Gruppera matchens mål per minut
+                    const minGroups = {};
+
+                    goals.forEach(g => {
+                        let rawMin = g.min ?? g.minut ?? g.Minut ?? g.Min ?? g.tid ?? g.Tid ?? g.m ?? '';
+                        let s = String(rawMin).replace(/\\.0$/, '').replace("'", "").trim();
+                        if (!s || s === '-' || s.toLowerCase() === 'nan') return;
+
+                        // Om tiden anges som "7:32" eller "07:32:00", plocka ut själva minuten ("7")
+                        if (/^\\d{1,2}:\\d{2}(:\\d{2})?$/.test(s)) {
+                            s = String(parseInt(s.split(':')[0], 10));
+                        }
+
+                        // Exkludera samlingsminuterna 45 och 90 (behåller t.ex. 45+2 och 90+3 om de anges exakt)
+                        if (s === '45' || s === '90') return;
+
+                        // Tips! Exkludera även stopptidsnoteringar som 45+1 eller 90+2 (Om det formatet finns inlagt)
+                        // Ändra då raden if (s === '45' || s === '90') return; till if (s.startsWith('45') || s.startsWith('90')) return;.)
+
+                        let gLag = g.lag || g.Lag || '';
+                        if (gLag === 'H') gLag = hLag;
+                        if (gLag === 'B') gLag = bLag;
+
+                        let rawS = String(g.skytt || g.skytt_visning || g.Spelare || 'Okänd').trim();
+                        let cleanS = typeof window.formatPersonName === 'function'
+                            ? window.formatPersonName(rawS)
+                            : rawS.split('(')[0].trim();
+                        cleanS = cleanS.replace(/\\(\\s*\\)/g, '').trim();
+
+                        if (!minGroups[s]) minGroups[s] = [];
+                        minGroups[s].push({ lag: gLag, skytt: cleanS });
+                    });
+
+                    // Plocka ut alla minuter med 2 eller fler mål
+                    Object.entries(minGroups).forEach(([minKey, gList]) => {
+                        if (gList.length < 2) return;
+
+                        const uniqueTeams = new Set(gList.map(x => x.lag).filter(Boolean));
+                        const sameTeam = uniqueTeams.size === 1;
+
+                        events.push({
+                            m,
+                            datum,
+                            sasong,
+                            minKey,
+                            count: gList.length,
+                            sameTeam,
+                            goalsList: gList,
+                            matchTxt: `${m.Hemmalag_Org || hLag} – ${m.Bortalag_Org || bLag} (${m.HM}–${m.BM})`
+                        });
+                    });
+                });
+
+                // Sortera nyaste matcher överst (ändra till b.count - a.count först om du vill ha 3+ mål överst)
+                events.sort((a, b) => b.datum.localeCompare(a.datum) || (parseInt(a.minKey, 10) || 0) - (parseInt(b.minKey, 10) || 0));
+
+                headHTML = `
+                    <tr>
+                        <th class="px-4 py-3 text-left">Datum</th>
+                        <th class="px-4 py-3 text-left">Säsong</th>
+                        <th class="px-4 py-3 text-center font-extrabold text-white bg-indigo-600 rounded-t-sm">Minut</th>
+                        <th class="px-4 py-3 text-center">Antal</th>
+                        <th class="px-4 py-3 text-center">Typ</th>
+                        <th class="px-4 py-3 text-left">Match & Resultat</th>
+                        <th class="px-4 py-3 text-left">Målskyttar i minuten</th>
+                    </tr>`;
+
+                bodyHTML = events.length === 0
+                    ? `<tr><td colspan="7" class="px-4 py-8 text-center text-slate-500 font-bold">Inga mål i samma minut hittades (exkl. 45' och 90').</td></tr>`
+                    : events.map((ev, idx) => {
+                        let mId = ev.m.Match_ID || ev.m.Matchnr || '';
+                        let clickAttr = mId ? `onclick="openMatchDetailsModal('${mId}')"` : '';
+
+                        let countBadge = ev.count >= 3
+                            ? `<span class="inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-black">${ev.count} mål</span>`
+                            : `<span class="font-bold text-slate-700">${ev.count} mål</span>`;
+
+                        let typeBadge = ev.sameTeam
+                            ? `<span class="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">Samma lag</span>`
+                            : `<span class="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-bold">Båda lagen</span>`;
+
+                        let scorersHtml = ev.goalsList
+                            .map(g => `<span class="font-semibold text-slate-800">${g.skytt}</span> <span class="text-slate-500">(${g.lag})</span>`)
+                            .join(' <span class="text-slate-300 mx-1">•</span> ');
+
+                        return `
+                        <tr ${clickAttr} class="${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50'} border-b border-slate-100 hover:bg-blue-50/70 cursor-pointer transition-colors" title="Klicka för matchfakta">
+                            <td class="px-4 py-3 font-mono text-xs text-slate-500 whitespace-nowrap">${ev.datum}</td>
+                            <td class="px-4 py-3 text-xs font-semibold text-slate-600 whitespace-nowrap">${ev.sasong}</td>
+                            <td class="px-4 py-3 text-center font-black text-indigo-700 bg-indigo-50/30 font-mono">${ev.minKey}'</td>
+                            <td class="px-4 py-3 text-center whitespace-nowrap">${countBadge}</td>
+                            <td class="px-4 py-3 text-center whitespace-nowrap">${typeBadge}</td>
+                            <td class="px-4 py-3 text-xs font-medium text-slate-700 whitespace-nowrap">${ev.matchTxt}</td>
+                            <td class="px-4 py-3 text-xs">${scorersHtml}</td>
+                        </tr>`;
+                    }).join('');
+            }
+
+            // ----------------------------------------------------
+            // 📅 VY: Kalender & Rytm (Månad och Veckodag)
+            // ----------------------------------------------------
+            // 📅 VY: Kalender & Rytm (Nu med 6 Avancerade Mätvärden)
+            // ----------------------------------------------------
+            else if (view === 'calendar_stats') {
+                
+                // Hämta inställningar (Sätt 'goals' som default om inget valts)
+                let metric = window.calendar_metric || 'goals';
+                
+                // Fånga Årtiondet LIVE direkt från rullistan
+                let decadeStr = 'ALL';
+                let decadeFilterEl = document.getElementById('event-decade-filter');
+                if (decadeFilterEl) decadeStr = String(decadeFilterEl.value).toUpperCase(); 
+                
+                let decadeVal = null;
+                if (decadeStr !== 'ALL' && decadeStr !== 'ALLA' && decadeStr !== '') {
+                    decadeVal = parseInt(decadeStr.replace(/\\D/g, ''), 10); 
+                    if (isNaN(decadeVal)) decadeVal = null;
+                }
+
+                // NYTT: Variablerna 'p' (publik totalt) och 'pm' (antal matcher med publikdata) tillagda
+                let dayStats = { 
+                    1: {n:'Måndag', m:0, g:0, p:0, pm:0}, 2: {n:'Tisdag', m:0, g:0, p:0, pm:0}, 3: {n:'Onsdag', m:0, g:0, p:0, pm:0}, 
+                    4: {n:'Torsdag', m:0, g:0, p:0, pm:0}, 5: {n:'Fredag', m:0, g:0, p:0, pm:0}, 6: {n:'Lördag', m:0, g:0, p:0, pm:0}, 0: {n:'Söndag', m:0, g:0, p:0, pm:0} 
+                };
+                let monthStats = { 
+                    1:{n:'Januari', m:0, g:0, p:0, pm:0}, 2:{n:'Februari', m:0, g:0, p:0, pm:0}, 3:{n:'Mars', m:0, g:0, p:0, pm:0}, 4:{n:'April', m:0, g:0, p:0, pm:0}, 
+                    5:{n:'Maj', m:0, g:0, p:0, pm:0}, 6:{n:'Juni', m:0, g:0, p:0, pm:0}, 7:{n:'Juli', m:0, g:0, p:0, pm:0}, 8:{n:'Augusti', m:0, g:0, p:0, pm:0}, 
+                    9:{n:'September', m:0, g:0, p:0, pm:0}, 10:{n:'Oktober', m:0, g:0, p:0, pm:0}, 11:{n:'November', m:0, g:0, p:0, pm:0}, 12:{n:'December', m:0, g:0, p:0, pm:0} 
+                };
+
+                let totalMatches = 0;
+                let totalGoals = 0;
+                let totalPublik = 0;
+                let totalPublikMatches = 0;
+
+                // 1. Skanna MATCH_DATA
+                if (typeof MATCH_DATA !== 'undefined') {
+                    MATCH_DATA.forEach(match => {
+                        if (match.Annullerad || !match.Datum) return;
+
+                        if (decadeVal !== null) {
+                            let matchYear = parseInt(String(match.År || match.Säsong || '').replace(/\\.0$/, ''), 10);
+                            if (isNaN(matchYear)) return;
+                            let matchDecade = Math.floor(matchYear / 10) * 10;
+                            if (matchDecade !== decadeVal) return;
+                        }
+
+                        let hg = parseInt(match.HM, 10);
+                        let bg = parseInt(match.BM, 10);
+                        if (isNaN(hg) || isNaN(bg)) return;
+                        
+                        let goals = hg + bg;
+                        
+                        // NYTT: Hämta och tvätta Publiksiffran!
+                        let publikVal = parseInt(String(match.Publik || '0').replace(/\\s/g, ''), 10);
+                        let hasPublik = (!isNaN(publikVal) && publikVal > 0);
+
+                        let dParts = String(match.Datum).split('-');
+                        
+                        if (dParts.length >= 3) {
+                            let y = parseInt(dParts[0], 10);
+                            let m = parseInt(dParts[1], 10);
+                            let d = parseInt(dParts[2].substring(0, 2), 10); 
+                            
+                            let dateObj = new Date(y, m - 1, d);
+                            let dayOfWeek = dateObj.getDay();
+
+                            // Fyll på med Mål & Matcher
+                            if (monthStats[m]) { monthStats[m].m++; monthStats[m].g += goals; }
+                            if (dayStats[dayOfWeek]) { dayStats[dayOfWeek].m++; dayStats[dayOfWeek].g += goals; }
+                            
+                            // NYTT: Fyll på med Publik (bara om publik finns!)
+                            if (hasPublik) {
+                                if (monthStats[m]) { monthStats[m].p += publikVal; monthStats[m].pm++; }
+                                if (dayStats[dayOfWeek]) { dayStats[dayOfWeek].p += publikVal; dayStats[dayOfWeek].pm++; }
+                                totalPublik += publikVal;
+                                totalPublikMatches++;
+                            }
+
+                            totalMatches++;
+                            totalGoals += goals;
+                        }
+                    });
+                }
+
+                // Hjälpfunktion för att hämta det matematiska värdet för staplarna
+                function getMetricValue(obj) {
+                    if (obj.m === 0) return 0;
+                    if (metric === 'goals') return obj.g;
+                    if (metric === 'matches') return obj.m;
+                    if (metric === 'avg') return obj.g / obj.m;
+                    if (metric === 'pct_goals') return (obj.g / totalGoals) * 100;
+                    if (metric === 'pct_matches') return (obj.m / totalMatches) * 100;
+                    // NYTT: Snittpublik (totalt / antalet matcher med publik)
+                    if (metric === 'audience') return obj.pm > 0 ? (obj.p / obj.pm) : 0;
+                    return 0;
+                }
+
+                // 2. Beräkna Max-värden baserat på vald vy
+                let maxMonthValue = Math.max(...Object.values(monthStats).map(x => getMetricValue(x)));
+                let maxDayValue = Math.max(...Object.values(dayStats).map(x => getMetricValue(x)));
+                if (maxMonthValue === 0) maxMonthValue = 1;
+                if (maxDayValue === 0) maxDayValue = 1;
+
+                // Knapp-stilar
+                let activeBtnClass = "bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-700";
+                let inactiveBtnClass = "bg-slate-100 text-slate-600 hover:text-slate-900 hover:bg-slate-200 border border-transparent hover:border-slate-300";
+                
+                // Helper för att generera knappar snyggare i koden
+                function renderBtn(metricId, label) {
+                    let c = metric === metricId ? activeBtnClass : inactiveBtnClass;
+                    return `<button onclick="window.calendar_metric='${metricId}'; renderEventRecords()" class="px-3 py-1.5 text-xs font-bold rounded-md transition-all ${c}">${label}</button>`;
+                }
+
+                // Diskret KPI anpassad efter valt mätetal och årtionde
+                let totalAvgGoals = totalMatches > 0 ? (totalGoals / totalMatches).toFixed(2) : '0.00';
+                let totalAvgPublik = totalPublikMatches > 0 ? Math.round(totalPublik / totalPublikMatches).toLocaleString('sv-SE') : '0';
+
+                let kpiContent = '';
+                if (metric === 'goals' || metric === 'pct_goals') {
+                    kpiContent = `
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Totalt:</span>
+                        <span class="font-black text-indigo-700">${totalGoals.toLocaleString('sv-SE')} mål</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="text-slate-500">${totalMatches.toLocaleString('sv-SE')} matcher</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="font-mono text-slate-600">${totalAvgGoals} / match</span>`;
+                } else if (metric === 'matches' || metric === 'pct_matches') {
+                    kpiContent = `
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Totalt:</span>
+                        <span class="font-black text-indigo-700">${totalMatches.toLocaleString('sv-SE')} matcher</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="text-slate-500">${totalGoals.toLocaleString('sv-SE')} mål</span>`;
+                } else if (metric === 'avg') {
+                    kpiContent = `
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Snitt (urval):</span>
+                        <span class="font-black text-indigo-700">${totalAvgGoals} mål/match</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="text-slate-500">${totalGoals.toLocaleString('sv-SE')} mål på ${totalMatches.toLocaleString('sv-SE')} matcher</span>`;
+                } else if (metric === 'audience') {
+                    kpiContent = totalPublikMatches > 0
+                        ? `
+                        <span class="font-bold text-slate-500 uppercase text-[10px]">Publiksnitt:</span>
+                        <span class="font-black text-indigo-700">${totalAvgPublik} / match</span>
+                        <span class="text-slate-300">|</span>
+                        <span class="text-slate-500">Totalt ${totalPublik.toLocaleString('sv-SE')} (${totalPublikMatches.toLocaleString('sv-SE')} matcher)</span>`
+                        : `<span class="text-slate-400 italic">Ingen publikdata i valt urval</span>`;
+                }
+
+                let kpiHtml = `
+                    <div class="inline-flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1 shadow-xs text-xs font-normal text-slate-700">
+                        ${kpiContent}
+                    </div>`;
+
+                let periodBadge = (decadeStr !== 'ALL' && decadeStr !== 'ALLA' && decadeStr !== '') ? decadeStr : 'Hela Historien';
+
+                headHTML = `
+                    <tr>
+                        <th class="px-4 py-4 bg-slate-50 border-b border-slate-200">
+                            <div class="flex flex-col xl:flex-row justify-between xl:items-center gap-3">
+                                
+                                <div class="flex flex-wrap items-center gap-2.5">
+                                    <span class="font-black text-indigo-900 text-xl tracking-wide flex items-center">
+                                        📅 Kalender & Rytm 
+                                        <span class="text-slate-500 bg-slate-200 px-2 py-0.5 rounded ml-2.5 text-sm font-bold shadow-inner">
+                                            ${periodBadge}
+                                        </span>
+                                    </span>
+                                    ${kpiHtml}
+                                </div>
+                                
+                                <!-- Switch Avancerade Vyer (Nu med Publiksnitt) -->
+                                <div class="flex flex-wrap items-center gap-1.5 bg-slate-200 p-1.5 rounded-lg shadow-inner w-fit">
+                                    ${renderBtn('goals', 'Mål (#)')}
+                                    ${renderBtn('matches', 'Matcher (#)')}
+                                    ${renderBtn('avg', 'Målsnitt')}
+                                    ${renderBtn('audience', 'Publiksnitt')} 
+                                    ${renderBtn('pct_goals', 'Mål (%)')}
+                                    ${renderBtn('pct_matches', 'Matcher (%)')}
+                                </div>
+                                
+                            </div>
+                        </th>
+                    </tr>
+                `;
+
+                if (totalMatches === 0) {
+                    bodyHTML = `<tr><td class="px-4 py-8 text-center text-slate-500 font-bold">Inga matcher hittades för detta val.</td></tr>`;
+                } else {
+                    
+                    // --- Generera HTML-block (Månad / Dag) ---
+                    function buildHtmlRows(dataObj, maxVal, isDay = false) {
+                        let html = "";
+                        let keys = isDay ? [1, 2, 3, 4, 5, 6, 0] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+                        
+                        keys.forEach(k => {
+                            let obj = dataObj[k];
+                            // Dölj bara om inga matcher alls spelats. För publiksnitt visar vi 0 om data saknas, 
+                            // annars försvinner t.ex. Januari helt bara för att publiksiffror saknas.
+                            if (obj.m === 0) return; 
+                            
+                            let val = getMetricValue(obj);
+                            let pctWidth = (val / maxVal) * 100;
+                            
+                            let mainText = "0", subText = "";
+                            if (metric === 'goals') { mainText = `${obj.g}`; subText = `mål`; }
+                            else if (metric === 'matches') { mainText = `${obj.m}`; subText = `matcher`; }
+                            else if (metric === 'avg') { mainText = `${val.toFixed(2)}`; subText = `mål/match`; }
+                            else if (metric === 'pct_goals') { mainText = `${val.toFixed(1)}%`; subText = `av totala målen`; }
+                            else if (metric === 'pct_matches') { mainText = `${val.toFixed(1)}%`; subText = `av totala matcherna`; }
+                            // NYTT: Publikformatering!
+                            else if (metric === 'audience') { 
+                                mainText = `${Math.round(val).toLocaleString('sv-SE')}`; 
+                                subText = `personer/match`; 
+                            }
+
+                            // Färglägg Helger gröna, Vardagar blå (Månader alltid indigo)
+                            let barColor = "bg-indigo-500";
+                            let textColor = "text-indigo-700";
+                            if (isDay) {
+                                let isWeekend = (k === 0 || k === 6);
+                                barColor = isWeekend ? "bg-emerald-500" : "bg-blue-500";
+                                textColor = isWeekend ? "text-emerald-700" : "text-blue-700";
+                            }
+
+                            html += `
+                            <div class="mb-4">
+                                <div class="flex justify-between items-end mb-1">
+                                    <span class="text-sm font-bold text-slate-700 uppercase tracking-wider">${obj.n}</span>
+                                    <div class="text-right">
+                                        <span class="text-sm font-black ${textColor}">${mainText}</span> 
+                                        <span class="text-xs font-bold text-slate-400 ml-1">${subText}</span>
+                                    </div>
+                                </div>
+                                <div class="w-full bg-slate-200 rounded-full h-3 shadow-inner">
+                                    <div class="${barColor} h-3 rounded-full transition-all duration-1000 shadow-sm" style="width: ${pctWidth}%"></div>
+                                </div>
+                            </div>`;
+                        });
+                        return html;
+                    }
+
+                    let monthHtml = buildHtmlRows(monthStats, maxMonthValue, false);
+                    let dayHtml = buildHtmlRows(dayStats, maxDayValue, true);
+
+                    // 3. Grid-Layout
+                    bodyHTML = `
+                    <tr>
+                        <td class="p-0 border-0">
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 p-6 bg-slate-50">
+                                <div class="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+                                    <h4 class="font-black text-slate-800 text-lg mb-6 pb-3 border-b border-slate-100 flex justify-between items-center">
+                                        <span>🗓️ Månadsfördelning</span>
+                                    </h4>
+                                    ${monthHtml}
+                                </div>
+                                <div class="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+                                    <h4 class="font-black text-slate-800 text-lg mb-6 pb-3 border-b border-slate-100 flex justify-between items-center">
+                                        <span>⏰ Veckodagsfördelning</span>
+                                    </h4>
+                                    ${dayHtml}
+                                </div>
+                            </div>
+                        </td>
+                    </tr>`;
+                }
+            }
+        } // <--- HÄR ÄR DEN TREDJE MÅSVINGEN SOM DU SKA FLYTTA NER! (Stänger det stora "else"-blocket)
+        
+        // RITA UT DIREKT OCH AVSLUTA FUNKTIONEN
+        let tHead = document.getElementById('event-record-thead');
+        let tBody = document.getElementById('event-record-tbody');
+        if (tHead) tHead.innerHTML = headHTML;
+        if (tBody) tBody.innerHTML = bodyHTML;
+        
+        return; 
+    }
+
+    // ==========================================
+    // 1C. EXTREMA MÅLHÄNDELSER (Största upphämtningar & Målexplosioner)
+    // ==========================================
+    const extremeMatchViews = ['max_comebacks', 'goal_explosions'];
+    
+    if (extremeMatchViews.includes(view)) {
+        let eventList = [];
+        
+        let comebackType = document.getElementById('toggle-comeback-type')?.checked ? 'draw' : 'win'; 
+        let explosionWindow = parseInt(document.getElementById('select-explosion-window')?.value || '15');
+        let explosionScope = document.getElementById('toggle-explosion-scope')?.checked ? 'both' : 'team';
+
+        // FIXEN: Definiera fTeam eftersom Händelse-fliken tittar på alla lag!
+        let fTeam = 'all'; 
+
+        MATCH_DATA.forEach(match => {
+            if (!match || match.Annullerad) return;
+            let hm = match.Hemmalag;
+            let bm = match.Bortalag;
+            let goals = match.Målskyttar || match.goals || [];
+            if (goals.length === 0) return;
+            
+            // Plats-filter (ifall användaren filtrerar på hemma/borta uppe i huvudmenyn)
+            // if (loc === 'home' && hm !== fTeam && fTeam !== 'all') return;
+            // if (loc === 'away' && bm !== fTeam && fTeam !== 'all') return;
+            // if (fTeam !== 'all' && hm !== fTeam && bm !== fTeam) return;
+
+            // --- 1. TVÄTTA OCH SORTERA MÅLEN KRONOLOGISKT ---
+            let parsedGoals = [];
+            goals.forEach(g => {
+                let sNot = String(g.not || "").toLowerCase();
+                let sSkytt = String(g.skytt || g.skytt_visning || "").toLowerCase();
+                let isOwn = sNot.includes("sjm") || sNot.includes("självmål") || sSkytt.includes("sjm") || sSkytt.includes("självmål");
+                
+                let scoringTeam = isOwn ? (g.lag === hm ? bm : hm) : g.lag;
+                
+                let minStr = String(g.minut || g.m || "").split('+')[0].trim();
+                let minNum = NaN;
+                if (minStr.includes(':')) {
+                    let parts = minStr.split(':');
+                    minNum = (parseInt(parts[0], 10) || 0) + 1; // Konverterar 0:13 till minut 1!
+                } else {
+                    minNum = parseInt(minStr.replace(/\\D/g, ''), 10);
+                }
+                parsedGoals.push({ team: scoringTeam, min: minNum, raw: g });
+            });
+            
+            parsedGoals.sort((a, b) => {
+                let ma = isNaN(a.min) ? 999 : a.min;
+                let mb = isNaN(b.min) ? 999 : b.min;
+                return ma - mb;
+            });
+
+            let mId = match.Match_ID || match.Datum + "_" + hm + "_" + bm;
+            let mDate = match.Datum || match.År || match.Säsong || "";
+
+            // --- LOGIK A: STÖRSTA UPPHÄMTNINGAR ---
+            if (view === 'max_comebacks') {
+                let hScore = 0, bScore = 0;
+                let hMaxDeficit = 0, bMaxDeficit = 0;
+                
+                // Stega igenom matchen och registrera det mest nattsvarata läget för varje lag!
+                parsedGoals.forEach(g => {
+                    if (g.team === hm) hScore++; else bScore++;
+                    
+                    let hDiff = bScore - hScore;
+                    let bDiff = hScore - bScore;
+                    
+                    if (hDiff > hMaxDeficit) hMaxDeficit = hDiff;
+                    if (bDiff > bMaxDeficit) bMaxDeficit = bDiff;
+                });
+                
+                let hWon = hScore > bScore; let hDrew = hScore === bScore;
+                let bWon = bScore > hScore; let bDrew = hScore === bScore;
+                let resStr = `${hScore}-${bScore}`;
+                
+                if (comebackType === 'win') {
+                    // Kollar Hemma-laget
+                    if (hWon && hMaxDeficit > 0 && (loc === 'all' || loc === 'home')) {
+                        eventList.push({ team: hm, opp: bm, deficit: hMaxDeficit, date: mDate, res: resStr, matchId: mId });
+                    }
+                    // Kollar Borta-laget
+                    if (bWon && bMaxDeficit > 0 && (loc === 'all' || loc === 'away')) {
+                        eventList.push({ team: bm, opp: hm, deficit: bMaxDeficit, date: mDate, res: resStr, matchId: mId });
+                    }
+                } else { // Upphämtning till Oavgjort
+                    if (hDrew && hMaxDeficit > 0 && (loc === 'all' || loc === 'home')) {
+                        eventList.push({ team: hm, opp: bm, deficit: hMaxDeficit, date: mDate, res: resStr, matchId: mId });
+                    }
+                    if (bDrew && bMaxDeficit > 0 && (loc === 'all' || loc === 'away')) {
+                        eventList.push({ team: bm, opp: hm, deficit: bMaxDeficit, date: mDate, res: resStr, matchId: mId });
+                    }
+                }
+            }
+            
+            // --- LOGIK B: MÅLEXPLOSIONER (Tidsfönster) ---
+            if (view === 'goal_explosions') {
+                // Vi kan bara använda mål där vi vet minuten!
+                let timedGoals = parsedGoals.filter(g => !isNaN(g.min) && g.min >= 1 && g.min <= 120);
+                if (timedGoals.length === 0) return;
+                
+                if (explosionScope === 'both') { // Båda lagen oavsett vem
+                    let maxGoals = 0, bestStart = 0, bestEnd = 0;
+                    
+                    for (let i = 0; i < timedGoals.length; i++) {
+                        let startMin = timedGoals[i].min;
+                        let endLimit = startMin + explosionWindow - 1; // +15 min från minut 10 = minut 24.
+                        
+                        let count = 0; let actualEnd = startMin;
+                        for (let j = i; j < timedGoals.length; j++) {
+                            if (timedGoals[j].min <= endLimit) { count++; actualEnd = timedGoals[j].min; } else break;
+                        }
+                        
+                        if (count > maxGoals) { maxGoals = count; bestStart = startMin; bestEnd = actualEnd; }
+                    }
+                    
+                    if (maxGoals >= 4) { // Bara riktiga explosioner platsar på listan!
+                        eventList.push({ 
+                            team: `${hm} & ${bm}`, opp: 'Delat', count: maxGoals, 
+                            timeStr: `Min ${bestStart}-${bestEnd}`, date: mDate, matchId: mId, res: `${hm} - ${bm}`
+                        });
+                    }
+                } else { // BARA ETT SPECIFIKT LAG
+                    [hm, bm].forEach(t => {
+                        // --- NYTT: AKTIVERA HEMMA/BORTA-FILTRET ---
+                        if (loc === 'home' && t !== hm) return; // Filtrera bort bortalaget om "Endast Hemma" är valt
+                        if (loc === 'away' && t !== bm) return; // Filtrera bort hemmalaget om "Endast Borta" är valt
+                        
+                        let tGoals = timedGoals.filter(g => g.team === t);
+                        if (tGoals.length < 3) return; // Laget måste ha gjort minst 3 mål
+                        
+                        let maxGoals = 0, bestStart = 0, bestEnd = 0;
+                        for (let i = 0; i < tGoals.length; i++) {
+                            let startMin = tGoals[i].min;
+                            let endLimit = startMin + explosionWindow - 1;
+                            
+                            let count = 0; let actualEnd = startMin;
+                            for (let j = i; j < tGoals.length; j++) {
+                                if (tGoals[j].min <= endLimit) { count++; actualEnd = tGoals[j].min; } else break;
+                            }
+                            
+                            if (count > maxGoals) { maxGoals = count; bestStart = startMin; bestEnd = actualEnd; }
+                        }
+                        
+                        if (maxGoals >= 3) {
+                            let opp = (t === hm) ? bm : hm;
+                            eventList.push({ 
+                                team: t, opp: opp, count: maxGoals, 
+                                timeStr: `Min ${bestStart}-${bestEnd}`, date: mDate, matchId: mId, res: `${hm} - ${bm}`
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        // --- RITA UT HTML-TABELLEN ---
+        let theadHtml = "", tbodyHtml = "";
+        
+        if (view === 'max_comebacks') {
+            eventList.sort((a, b) => b.deficit - a.deficit || a.date.localeCompare(b.date)); // Sortera på djupast grop!
+            let label = comebackType === 'win' ? 'VÄNDNING TILL VINST' : 'RÄDDAT TILL KRYSS';
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">LAG</th><th class="px-4 py-3">MOTSTÅNDARE</th><th class="px-4 py-3 text-center">DATUM & RESULTAT</th><th class="px-4 py-3 text-right text-emerald-600">${label}</th></tr>`;
+            tbodyHtml = eventList.slice(0, 50).map((ev, i) => `
+                <tr onclick="window.openMatchDetailsModal('${ev.matchId}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att se exakt hur vändningen gick till!">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800 group-hover:text-blue-600">${ev.team}</td>
+                    <td class="px-4 py-3 font-semibold text-slate-500">${ev.opp}</td>
+                    <td class="px-4 py-3 text-center text-slate-600 font-medium">${ev.date} <span class="text-xs font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded ml-2">${ev.res}</span></td>
+                    <td class="px-4 py-3 text-right font-black text-emerald-600 text-lg">Från ${ev.deficit}-målsunderläge</td>
+                </tr>
+            `).join('');
+            
+        } else if (view === 'goal_explosions') {
+            eventList.sort((a, b) => {
+                if (b.count !== a.count) return b.count - a.count; // 1. Flest mål
+                let aTime = parseInt(a.timeStr.split('-')[1]) - parseInt(a.timeStr.match(/\\d+/)[0]);
+                let bTime = parseInt(b.timeStr.split('-')[1]) - parseInt(b.timeStr.match(/\\d+/)[0]);
+                return aTime - bTime; // 2. Kortast tid (Tiebreaker)
+            });
+            
+            let label = explosionScope === 'both' ? 'MÅL TOTALT (BÅDA LAGEN)' : 'MÅL (DET SPECIFIKA LAGET)';
+            let scopeText = explosionScope === 'both' ? 'MÅLRIKA MATCHER' : 'EXPLOSIVT LAG';
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">${scopeText}</th><th class="px-4 py-3">MOTSTÅNDARE</th><th class="px-4 py-3 text-center">TIDSFÖNSTER (MAX ${explosionWindow} MIN)</th><th class="px-4 py-3 text-right text-rose-600">${label}</th></tr>`;
+            tbodyHtml = eventList.slice(0, 50).map((ev, i) => `
+                <tr onclick="window.openMatchDetailsModal('${ev.matchId}')" class="border-b border-slate-100 hover:bg-slate-50 cursor-pointer group transition-colors" title="Klicka för att se hela målexplosionen!">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800 group-hover:text-blue-600">${ev.team}</td>
+                    <td class="px-4 py-3 font-semibold text-slate-500">${ev.opp}</td>
+                    <td class="px-4 py-3 text-center font-medium"><span class="bg-rose-50 text-rose-700 font-bold px-2 py-1 border border-rose-100 rounded text-xs">${ev.timeStr}</span> <span class="text-[10px] ml-1 text-slate-400 font-bold uppercase tracking-wider block mt-1">${ev.date} (${ev.res})</span></td>
+                    <td class="px-4 py-3 text-right font-black text-rose-600 text-xl">${ev.count} st</td>
+                </tr>
+            `).join('');
+        }
+        
+        document.getElementById('event-record-thead').innerHTML = theadHtml;
+        document.getElementById('event-record-tbody').innerHTML = tbodyHtml;
+        return; // Avslutar här så vi inte kör den gamla logiken!
+    }
+
+    // ==========================================
+    // 1B. LAG-DATA: MATCHDRAMATIK, FIRST BLOOD & LATE 0-0
+    // ==========================================
+    const teamDramaViews = ['team_comebacks', 'team_collapses', 'team_first_goal_win', 'team_first_goal_loss', 'team_late_00_breakers'];
+    
+    if (teamDramaViews.includes(view)) {
+        let teamStats = {};
+        
+        const initTeam = (t) => {
+            if (!teamStats[t]) {
+                teamStats[t] = {
+                    name: t, matches: 0,
+                    scoredFirst: 0, scoredFirstWon: 0, scoredFirstDrew: 0, scoredFirstLost: 0,
+                    concededFirst: 0, concededFirstWon: 0, concededFirstDrew: 0, concededFirstLost: 0,
+                    lateZeroZeroBreakers: 0, zeroZero: 0
+                };
+            }
+        };
+
+        MATCH_DATA.forEach(match => {
+            if (!match || match.Annullerad) return;
+
+            let hm = match.Hemmalag;
+            let bm = match.Bortalag;
+            initTeam(hm); 
+            initTeam(bm);
+
+            const goals = match.Målskyttar || match.goals || [];
+            
+            // Hämta slutresultat
+            let finalHM = 0, finalBM = 0;
+            if (match.HM !== undefined && match.BM !== undefined) {
+                finalHM = parseInt(match.HM);
+                finalBM = parseInt(match.BM);
+            } else {
+                goals.forEach(g => {
+                    let isHome = g.lag === hm;
+                    let isOwn = String(g.not || "").toLowerCase().includes("sjm") || String(g.skytt || "").toLowerCase().includes("sjm");
+                    if (isOwn) { if (isHome) finalBM++; else finalHM++; } else { if (isHome) finalHM++; else finalBM++; }
+                });
+            }
+            
+            let hWon = finalHM > finalBM;
+            let aWon = finalBM > finalHM;
+            let draw = finalHM === finalBM;
+
+            // Om matchen slutar 0-0
+            if (goals.length === 0) {
+                if (loc === 'all' || loc === 'home') { teamStats[hm].matches++; teamStats[hm].zeroZero++; }
+                if (loc === 'all' || loc === 'away') { teamStats[bm].matches++; teamStats[bm].zeroZero++; }
+                return; 
+            }
+
+            // Hitta första målet
+            let firstGoal = goals[0];
+            let sNot = String(firstGoal.not || "").toLowerCase();
+            let sSkytt = String(firstGoal.skytt || firstGoal.skytt_visning || "").toLowerCase();
+            let isOwn = sNot.includes("sjm") || sNot.includes("självmål") || sSkytt.includes("sjm") || sSkytt.includes("självmål");
+            
+            let scoringTeam = firstGoal.lag;
+            let concedingTeam = (scoringTeam === hm) ? bm : hm;
+            
+            let firstBloodTeam = isOwn ? concedingTeam : scoringTeam;
+            let firstConcededTeam = isOwn ? scoringTeam : concedingTeam;
+            
+            // --- NYTT: NOLL-NOLL DÖDARE ---
+            // Om första målet i matchen görs väldigt sent (t.ex. efter minut 75)
+            let lateZeroZeroLimit = 75; 
+            let isLateBreaker = false;
+            
+            // Försök utläsa minuten (kan vara "89'", "90+2")
+            let minStr = String(firstGoal.minut || firstGoal.m || "0").split('+')[0];
+            let minNum = parseInt(minStr.replace(/\\D/g, ''));
+            if (!isNaN(minNum) && minNum >= lateZeroZeroLimit) {
+                isLateBreaker = true;
+            }
+
+            // Registrera händelser (Hemmalag)
+            if (loc === 'all' || loc === 'home') {
+                teamStats[hm].matches++;
+                if (firstBloodTeam === hm) {
+                    teamStats[hm].scoredFirst++;
+                    if (hWon) teamStats[hm].scoredFirstWon++;
+                    else if (draw) teamStats[hm].scoredFirstDrew++;
+                    else teamStats[hm].scoredFirstLost++; 
+                    
+                    if (isLateBreaker) teamStats[hm].lateZeroZeroBreakers++; // <-- Laget bröt 0-0 sent!
+                } else if (firstConcededTeam === hm) {
+                    teamStats[hm].concededFirst++;
+                    if (hWon) teamStats[hm].concededFirstWon++; 
+                    else if (draw) teamStats[hm].concededFirstDrew++;
+                    else teamStats[hm].concededFirstLost++;
+                }
+            }
+
+            // Registrera händelser (Bortalag)
+            if (loc === 'all' || loc === 'away') {
+                teamStats[bm].matches++;
+                if (firstBloodTeam === bm) {
+                    teamStats[bm].scoredFirst++;
+                    if (aWon) teamStats[bm].scoredFirstWon++;
+                    else if (draw) teamStats[bm].scoredFirstDrew++;
+                    else teamStats[bm].scoredFirstLost++; 
+                    
+                    if (isLateBreaker) teamStats[bm].lateZeroZeroBreakers++; // <-- Laget bröt 0-0 sent!
+                } else if (firstConcededTeam === bm) {
+                    teamStats[bm].concededFirst++;
+                    if (aWon) teamStats[bm].concededFirstWon++; 
+                    else if (draw) teamStats[bm].concededFirstDrew++;
+                    else teamStats[bm].concededFirstLost++;
+                }
+            }
+        });
+
+        let teamList = Object.values(teamStats);
+        let theadHtml = "", tbodyHtml = "";
+
+        if (view === 'team_comebacks') {
+            teamList = teamList.filter(t => t.concededFirstWon > 0).sort((a, b) => b.concededFirstWon - a.concededFirstWon || b.concededFirstDrew - a.concededFirstDrew);
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Klubb</th><th class="px-4 py-3 text-center">Underläge i Matcher</th><th class="px-4 py-3 text-center text-emerald-600">Vända till Vinst</th><th class="px-4 py-3 text-center text-amber-500">Räddade Kryss</th></tr>`;
+            tbodyHtml = teamList.slice(0, 50).map((t, i) => `
+                <tr class="border-b border-slate-100 bg-white">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${t.name}</td>
+                    <td class="px-4 py-3 text-center text-slate-500 font-medium">${t.concededFirst}</td>
+                    <td class="px-4 py-3 text-center font-black text-emerald-600 text-lg">${t.concededFirstWon}</td>
+                    <td class="px-4 py-3 text-center font-bold text-amber-500">${t.concededFirstDrew}</td>
+                </tr>`).join('');
+                
+        } else if (view === 'team_collapses') {
+            teamList = teamList.filter(t => t.scoredFirstLost > 0).sort((a, b) => b.scoredFirstLost - a.scoredFirstLost || b.scoredFirstDrew - a.scoredFirstDrew);
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Klubb</th><th class="px-4 py-3 text-center">Tagit Ledningen i Matcher</th><th class="px-4 py-3 text-center text-rose-600">Tappat till Förlust</th><th class="px-4 py-3 text-center text-orange-400">Tappat till Kryss</th></tr>`;
+            tbodyHtml = teamList.slice(0, 50).map((t, i) => `
+                <tr class="border-b border-slate-100 bg-white">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${t.name}</td>
+                    <td class="px-4 py-3 text-center text-slate-500 font-medium">${t.scoredFirst}</td>
+                    <td class="px-4 py-3 text-center font-black text-rose-600 text-lg">${t.scoredFirstLost}</td>
+                    <td class="px-4 py-3 text-center font-bold text-orange-400">${t.scoredFirstDrew}</td>
+                </tr>`).join('');
+                
+        } else if (view === 'team_first_goal_win') {
+            teamList = teamList.filter(t => t.scoredFirst >= 5).map(t => {
+                t.winPct = (t.scoredFirstWon / t.scoredFirst) * 100;
+                return t;
+            }).sort((a, b) => b.winPct - a.winPct || b.scoredFirstWon - a.scoredFirstWon);
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Klubb</th><th class="px-4 py-3 text-center">Tagit Ledningen i Matcher</th><th class="px-4 py-3 text-center text-emerald-600">Bibehållen Vinst</th><th class="px-4 py-3 text-right text-blue-600">Vinstprocent</th></tr>`;
+            tbodyHtml = teamList.slice(0, 50).map((t, i) => `
+                <tr class="border-b border-slate-100 bg-white">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${t.name}</td>
+                    <td class="px-4 py-3 text-center text-slate-500 font-medium">${t.scoredFirst}</td>
+                    <td class="px-4 py-3 text-center font-bold text-emerald-600">${t.scoredFirstWon}</td>
+                    <td class="px-4 py-3 text-right font-black text-blue-600 text-lg">${t.winPct.toFixed(1)}%</td>
+                </tr>`).join('');
+                
+        } else if (view === 'team_first_goal_loss') {
+            teamList = teamList.filter(t => t.concededFirst >= 5).map(t => {
+                t.winPct = (t.concededFirstWon / t.concededFirst) * 100;
+                return t;
+            }).sort((a, b) => b.winPct - a.winPct || b.concededFirstWon - a.concededFirstWon);
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Klubb</th><th class="px-4 py-3 text-center">Insläppt Första Mål</th><th class="px-4 py-3 text-center text-emerald-600">Ändå Vunnit</th><th class="px-4 py-3 text-right text-purple-600">Vinstprocent</th></tr>`;
+            tbodyHtml = teamList.slice(0, 50).map((t, i) => `
+                <tr class="border-b border-slate-100 bg-white">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${t.name}</td>
+                    <td class="px-4 py-3 text-center text-slate-500 font-medium">${t.concededFirst}</td>
+                    <td class="px-4 py-3 text-center font-bold text-emerald-600">${t.concededFirstWon}</td>
+                    <td class="px-4 py-3 text-right font-black text-purple-600 text-lg">${t.winPct.toFixed(1)}%</td>
+                </tr>`).join('');
+        }
+        // --- NYTT: NOLL-NOLL DÖDARE ---
+        else if (view === 'team_late_00_breakers') {
+            teamList = teamList.filter(t => t.lateZeroZeroBreakers > 0).sort((a, b) => b.lateZeroZeroBreakers - a.lateZeroZeroBreakers);
+            
+            theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Klubb</th><th class="px-4 py-3 text-center" title="Brutit ett 0-0 läge efter 75:e minuten">Sena 0-0-Mål (Sista kvarten)</th><th class="px-4 py-3 text-center text-indigo-500">Totalt matcher spelade</th></tr>`;
+            tbodyHtml = teamList.slice(0, 50).map((t, i) => `
+                <tr class="border-b border-slate-100 bg-white">
+                    <td class="px-4 py-3 text-center font-bold text-slate-400">${i + 1}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${t.name}</td>
+                    <td class="px-4 py-3 text-center font-black text-indigo-600 text-lg">${t.lateZeroZeroBreakers}</td>
+                    <td class="px-4 py-3 text-center font-medium text-slate-500">${t.matches}</td>
+                </tr>`).join('');
+        }
+
+        document.getElementById('event-record-thead').innerHTML = theadHtml;
+        document.getElementById('event-record-tbody').innerHTML = tbodyHtml;
+        return;
+    }
+    
+    // ==========================================
+    // 2. VOLYMDATA (Gjorda mål, GWG, Självmål etc)
+    // ==========================================
+    let playerStats = {};
+
+    MATCH_DATA.forEach(match => {
+        if (!match || match.Annullerad) return;
+
+        let matchId = match.Match_ID || `${match.Datum}_${match.Hemmalag}_${match.Bortalag}`;
+        let matchYear = parseInt(String(match.Datum || match.År || "").substring(0, 4));
+
+        const goals = match.Målskyttar || match.goals || [];
+        
+        // --- MATCHDRAMATIK: Läs in slutresultat för att kunna hitta GWG ---
+        let finalHM = 0, finalBM = 0;
+        if (match.HM !== undefined && match.BM !== undefined) {
+            finalHM = parseInt(match.HM);
+            finalBM = parseInt(match.BM);
+        } else {
+            goals.forEach(g => {
+                let isHome = g.lag === match.Hemmalag;
+                let isOwn = String(g.not || "").toLowerCase().includes("sjm") || String(g.skytt || "").toLowerCase().includes("sjm");
+                if (isOwn) { if (isHome) finalBM++; else finalHM++; } else { if (isHome) finalHM++; else finalBM++; }
+            });
+        }
+        
+        let isDrawFinal = (finalHM === finalBM) && (finalHM > 0);
+        let losingScore = Math.min(finalHM, finalBM);
+        let winningTeam = finalHM > finalBM ? match.Hemmalag : (finalBM > finalHM ? match.Bortalag : null);
+        
+        let lastGoalIndex = goals.length - 1;
+        let runningHome = 0;
+        let runningAway = 0;
+
+        // --- MÅLHANTERING ---
+        goals.forEach((g, idx) => {
+            let sNot = String(g.not || "").toLowerCase();
+            let sSkytt = String(g.skytt || g.skytt_visning || "").toLowerCase();
+            
+            // Kolla först om det är ett självmål (vi ignorerar GWG i denna check)
+            let isOwn = sNot.includes("sjm") || sNot.includes("självmål") || sSkytt.includes("sjm") || sSkytt.includes("självmål");
+            let isPen = sNot.includes("straff");
+            let isHomeTeam = g.lag === match.Hemmalag;
+            
+            // Kolla ställningen PRECIS INNAN målet görs
+            let isTiedBefore = (runningHome === runningAway);
+            
+            // Uppdatera resultattavlan
+            if (isOwn) {
+                if (isHomeTeam) runningAway++; else runningHome++;
+            } else {
+                if (isHomeTeam) runningHome++; else runningAway++;
+            }
+            
+            // --- NY DYNAMISK BERÄKNING AV GWG & TIEBREAKERS ---
+            let isLastGoal = (idx === lastGoalIndex);
+            let isTieBreaker = (isLastGoal && isTiedBefore && !isDrawFinal); 
+            let isEqualizer = (isLastGoal && isDrawFinal); 
+            
+            // Dynamisk GWG
+            let isDynamicGWG = false;
+            if (winningTeam && g.lag === winningTeam && !isOwn) {
+                let currentScore = isHomeTeam ? runningHome : runningAway;
+                if (currentScore === losingScore + 1) {
+                    isDynamicGWG = true;
+                }
+            }
+
+            // Hemma/Borta-Filtret
+            if (loc === 'home' && !isHomeTeam) return;
+            if (loc === 'away' && isHomeTeam) return;
+
+            // --- NYTT: SMARTARE NAMNTVÄTT (Bort med GWG och Skräp!) ---
+            let pName = String(g.skytt || g.skytt_visning || "").trim();
+            
+            if (isOwn) {
+                // Om det är ett självmål, titta i NOT för namnet.
+                pName = String(g.not || "").trim();
+                
+                // JS-KORRIGERING: Använd /gi på slutet istället för (?i) i början
+                pName = pName.replace(/\\b(gwg|självmål|sjm)\\b/gi, "").replace(/,/g, "").trim();
+                
+                // Om Not-kolumnen var tom, eller bara innehöll ordet "GWG/Sjm", skriv "Okänd spelare"
+                if (!pName || pName.toLowerCase() === "okänd") {
+                    pName = "Okänd spelare"; 
+                }
+            } else {
+                // Om det INTE är ett självmål, rensa bort eventuellt ", GWG" eller "(Straff)" från det vanliga namnet
+                // JS-KORRIGERING: Använd /gi på slutet istället för (?i)
+                pName = pName.replace(/,\\s*gwg/gi, "").replace(/\\(straff\\)/gi, "").trim();
+            }
+            
+            if (!pName) return;
+
+            // FIXEN: Vi behåller hela originalnamnet inkl (1897) som nyckel (men kallar den cleanName så koden slipper ändras!)
+            let cleanName = pName; 
+
+            if (!playerStats[cleanName]) {
+                playerStats[cleanName] = { 
+                    // name: tvättas för skärmen, rawName: sparas ifall det behövs
+                    name: pName.replace(/\\s*\\(\\d{4}\\)$/, "").trim(), rawName: pName, 
+                    mal: 0, gwg: 0, tiebreaker: 0, equalizer: 0, straff: 0, sjm: 0, utv: 0, mal_i_utv_matcher: 0,
+                    klubbar: new Set(), mal_matcher: new Set(), years: new Set() 
+                };
+            }
+
+            if (!isNaN(matchYear) && matchYear > 1900) playerStats[cleanName].years.add(matchYear);
+
+            if (isOwn) {
+                playerStats[cleanName].sjm++;
+            } else {
+                playerStats[cleanName].mal++;
+                
+                // NU tvingar vi in den dynamiska uträkningen av GWG!
+                if (isDynamicGWG || g.is_gwg) playerStats[cleanName].gwg++;
+                if (isTieBreaker) playerStats[cleanName].tiebreaker++;
+                if (isEqualizer) playerStats[cleanName].equalizer++;
+                if (isPen) playerStats[cleanName].straff++;
+                
+                playerStats[cleanName].mal_matcher.add(matchId);
+                
+                // ISOLERING: Lägg BARA till klubben i listan om det är ett vanligt mål
+                if (g.lag) playerStats[cleanName].klubbar.add(g.lag);
+            }
+        });
+
+        // --- UTVISNINGSHANTERING ---
+        const cards = match.Utvisningar || [];
+        cards.forEach(u => {
+            let isHome = u.Klubb === match.Hemmalag;
+            
+            // Hemma/Borta-Filtret
+            if (loc === 'home' && !isHome) return;
+            if (loc === 'away' && isHome) return;
+
+            let pName = String(u.Namn || "").trim();
+            if (!pName) return;
+            
+            // FIXEN FÖR UTVISNINGAR: Behandla namnet på exakt samma sätt!
+            let cleanName = pName; 
+
+            if (!playerStats[cleanName]) {
+                playerStats[cleanName] = { 
+                    name: pName.replace(/\\s*\\(\\d{4}\\)$/, "").trim(), rawName: pName, 
+                    mal: 0, gwg: 0, tiebreaker: 0, equalizer: 0, straff: 0, sjm: 0, utv: 0, mal_i_utv_matcher: 0,
+                    klubbar: new Set(), mal_matcher: new Set(), years: new Set() 
+                };
+            }
+            if (!isNaN(matchYear) && matchYear > 1900) playerStats[cleanName].years.add(matchYear);
+            playerStats[cleanName].utv++;
+            // UTVISNINGS-ISOLERING: Smutsa inte ner den vanliga klubblistan med röda kort
+            // if (u.Klubb) playerStats[cleanName].klubbar.add(u.Klubb);
+            
+            let goalsInThisMatch = 0;
+            goals.forEach(g => {
+                let gName = String(g.skytt || g.skytt_visning || "").replace(/\\s*\\(\\d{4}\\)$/, "").trim();
+                let gNot = String(g.not || "").toLowerCase();
+                let gIsOwn = gNot.includes("sjm") || gNot.includes("självmål");
+                if (gName === cleanName && !gIsOwn) {
+                    goalsInThisMatch++;
+                }
+            });
+            playerStats[cleanName].mal_i_utv_matcher += goalsInThisMatch;
+        });
+    });
+
+    let list = Object.values(playerStats);
+   
+    // ==========================================
+    // 3. RITA UT VALD VOLYMDATA
+    // ==========================================
+    let theadHtml = "", sortKey = "", valColor = "text-blue-600";
+
+    // ==========================================
+    // 🎩 SPECIALVY: HATTRICKS I SVIT (Consecutive)
+    // ==========================================
+    if (view === 'consecutive_hattricks') {
+        let hattrickEvents = [];
+        let teamMatches = {}; // Klubbarnas kompletta spelschema
+
+        // 1. Skanna alla matcher efter hattricks & bygg spelscheman
+        MATCH_DATA.forEach(m => {
+            if (m.Annullerad) return;
+
+            let mId = m.Match_ID || m.Matchnr;
+            let mDate = m.Datum;
+            let origH = m.Hemmalag_Org || m.Hemmalag;
+            let origB = m.Bortalag_Org || m.Bortalag;
+
+            if (!teamMatches[origH]) teamMatches[origH] = [];
+            if (!teamMatches[origB]) teamMatches[origB] = [];
+            teamMatches[origH].push({ date: mDate, id: mId });
+            teamMatches[origB].push({ date: mDate, id: mId });
+
+            if (m.Målskyttar && m.Målskyttar.length > 0) {
+                let playerGoalCounts = {};
+                m.Målskyttar.forEach(g => {
+                    if (!g.skytt_visning) return;
+                    let key = g.skytt_visning + '|' + g.lag; 
+                    playerGoalCounts[key] = (playerGoalCounts[key] || 0) + 1;
+                });
+
+                for (let key in playerGoalCounts) {
+                    if (playerGoalCounts[key] >= 3) {
+                        let [skytt, lag] = key.split('|');
+                        hattrickEvents.push({ 
+                            player: skytt, team: lag, date: mDate, id: mId, goals: playerGoalCounts[key]
+                        });
+                    }
+                }
+            }
+        });
+
+        // 2. Sortera alla klubbars spelschema kronologiskt
+        for (let team in teamMatches) {
+            teamMatches[team].sort((a, b) => a.date.localeCompare(b.date));
+        }
+
+        // 3. Gruppera Hattricks per Spelare+Klubb
+        let hattricksByPlayer = {};
+        hattrickEvents.forEach(h => {
+            let pKey = h.player + '|' + h.team;
+            if (!hattricksByPlayer[pKey]) hattricksByPlayer[pKey] = [];
+            hattricksByPlayer[pKey].push(h);
+        });
+
+        let streakResults = [];
+
+        // 4. Jämför hattricks mot lagets spelschema
+        for (let pKey in hattricksByPlayer) {
+            let hList = hattricksByPlayer[pKey];
+            if (hList.length < 2) continue; // Måste ha gjort minst 2 hattricks totalt
+
+            hList.sort((a, b) => a.date.localeCompare(b.date));
+            let team = hList[0].team;
+            let player = hList[0].player;
+            let tMatches = teamMatches[team];
+            
+            let currentStreak = 1;
+            let maxStreak = 1;
+            
+            // Magin: Skapar en KLICKBAR länk till din modal!
+            const createLink = (match) => `<span class="cursor-pointer text-blue-600 hover:text-blue-800 font-black hover:underline transition-colors px-1" title="Klicka för matchdetaljer!" onclick="if(window.openMatchDetailsModal) window.openMatchDetailsModal('${match.id}')">${match.date} (${match.goals} mål)</span>`;
+            
+            let streakLinks = [ createLink(hList[0]) ];
+            let bestStreakLinks = [...streakLinks];
+
+            for (let i = 1; i < hList.length; i++) {
+                let prevMatchId = hList[i-1].id;
+                let currMatchId = hList[i].id;
+                let prevIdx = tMatches.findIndex(tm => tm.id === prevMatchId);
+                let currIdx = tMatches.findIndex(tm => tm.id === currMatchId);
+                
+                // Var matcherna direkt efter varandra för klubben?
+                if (currIdx === prevIdx + 1) {
+                    currentStreak++;
+                    streakLinks.push(createLink(hList[i]));
+                    if (currentStreak > maxStreak) {
+                        maxStreak = currentStreak;
+                        bestStreakLinks = [...streakLinks];
+                    }
+                } else {
+                    currentStreak = 1;
+                    streakLinks = [ createLink(hList[i]) ];
+                }
+            }
+            
+            if (maxStreak > 1) {
+                streakResults.push({ name: player, team: team, count: maxStreak, htmlLinks: bestStreakLinks.join(' <span class="text-slate-300">➔</span> ') });
+            }
+        }
+
+        streakResults.sort((a, b) => b.count - a.count);
+        
+        // 5. Rita ut tabellen
+        let html = '';
+        if (streakResults.length === 0) {
+            html = `<tr><td colspan="4" class="text-center py-8 text-slate-500 font-bold text-lg">Ingen spelare har gjort hattrick i raka matcher i den valda datan.</td></tr>`;
+        } else {
+            streakResults.forEach((r, i) => {
+                html += `
+                <tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors group">
+                    <td class="px-4 py-4 font-bold text-slate-400 text-center align-middle">${i + 1}</td>
+                    <td class="px-4 py-4 font-bold text-slate-800 align-middle">${r.name} <span class="text-[10px] text-slate-500 uppercase block tracking-wider mt-1">${r.team}</span></td>
+                    <td class="px-4 py-4 font-black text-amber-500 text-center text-xl align-middle">${r.count} <span class="text-xs font-bold text-slate-400 uppercase tracking-wider ml-1">matcher</span></td>
+                    <td class="px-4 py-4 text-sm align-middle leading-relaxed">${r.htmlLinks}</td>
+                </tr>`;
+            });
+        }
+        
+        document.getElementById('event-record-thead').innerHTML = `
+            <tr>
+                <th class="px-4 py-3 w-12 text-center text-slate-400">#</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Målskytt & Klubb</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs text-amber-500">Hattricks i rad</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Matcher (Klicka för info)</th>
+            </tr>`;
+        document.getElementById('event-record-tbody').innerHTML = html;
+        return; // AVBRYT den ordinarie loopen här (eftersom vi redan ritat ut datan)!
+    }
+    // ==========================================
+    // 🎢 SPECIALVY: VILDA SVÄNGNINGAR (Lead Swings)
+    // ==========================================
+    if (view === 'lead_swings') {
+        
+        // UI KONTROLL: Vänd på synligheten för just denna vy
+        let singleSwingToggleLabel = document.getElementById('toggle-single-swings-label');
+        let locFilter = document.getElementById('event-location-filter');
+        let decadeFilter = document.getElementById('event-decade-filter');
+        
+        if (singleSwingToggleLabel) singleSwingToggleLabel.classList.remove('hidden'); // Visa 1-bytes knappen
+        if (locFilter) locFilter.classList.add('hidden'); // Göm Hemma/Borta
+        if (decadeFilter) decadeFilter.classList.remove('hidden'); // Visa Decennium
+        
+        // Hämta inställningar från filtren
+        let singleSwingCheckbox = document.getElementById('toggle-single-swings');
+        let showSingleSwings = singleSwingCheckbox ? singleSwingCheckbox.checked : false;
+        let selectedDecade = decadeFilter ? decadeFilter.value : 'all';
+
+        let swingMatches = [];
+
+        MATCH_DATA.forEach(m => {
+            if (m.Annullerad) return;
+            if (!m.Målskyttar || m.Målskyttar.length === 0) return;
+
+            // FILTRERING: Decennium
+            if (selectedDecade !== 'all') {
+                let matchYear = parseInt(m.Datum.substring(0, 4));
+                let decStart = parseInt(selectedDecade);
+                // Om matchen inte spelades inom det valda årtiondet (t.ex. 1920-1929), hoppa över den
+                if (matchYear < decStart || matchYear > decStart + 9) return;
+            }
+
+            let homeTeam = m.Hemmalag_Org || m.Hemmalag;
+            let awayTeam = m.Bortalag_Org || m.Bortalag;
+
+            let goals = [...m.Målskyttar].sort((a, b) => {
+                let minA = parseInt(String(a.minut).replace(/\\D/g, '')) || 999;
+                let minB = parseInt(String(b.minut).replace(/\\D/g, '')) || 999;
+                return minA - minB;
+            });
+
+            let hScore = 0, aScore = 0;
+            let historicalLeader = null;
+            let swings = 0;
+            let matchLog = []; 
+
+            goals.forEach(g => {
+                let isHome = (g.lag === homeTeam);
+                let isOwnGoal = (g.not && g.not.toLowerCase().includes('sjm')) || (g.innebord && g.innebord.toLowerCase().includes('sjm'));
+                
+                if (isHome && !isOwnGoal) hScore++;
+                else if (!isHome && isOwnGoal) hScore++;
+                else aScore++;
+                
+                let visningsNamn = g.skytt_visning || g.skytt;
+                let logEntry = isOwnGoal ? `${g.minut}' ${hScore}-${aScore} (${visningsNamn}, SJM)` : `${g.minut}' ${hScore}-${aScore} (${visningsNamn})`;
+                matchLog.push(logEntry);
+
+                let newLeader = null;
+                if (hScore > aScore) newLeader = 'H';
+                else if (aScore > hScore) newLeader = 'A';
+
+                if (newLeader) {
+                    if (historicalLeader && historicalLeader !== newLeader) swings++;
+                    historicalLeader = newLeader;
+                }
+            });
+
+            if (swings > 0) {
+                swingMatches.push({
+                    date: m.Datum,
+                    id: m.Match_ID || m.Matchnr,
+                    home: homeTeam,
+                    away: awayTeam,
+                    swings: swings,
+                    finalScore: `${hScore}-${aScore}`,
+                    log: matchLog.join(' <span class="text-slate-300 font-bold px-1">➔</span> ')
+                });
+            }
+        });
+
+        // FILTRERING: Göm 1-bytarna om knappen inte är ikryssad
+        if (!showSingleSwings) {
+            swingMatches = swingMatches.filter(m => m.swings > 1);
+        }
+
+        swingMatches.sort((a, b) => b.swings - a.swings || new Date(b.date) - new Date(a.date));
+        
+        let html = '';
+        if (swingMatches.length === 0) {
+            html = `<tr><td colspan="5" class="text-center py-8 text-slate-500 font-bold text-lg">Inga matcher med ledningsbyten hittades i det valda decenniet.</td></tr>`;
+        } else {
+            swingMatches.forEach((r, i) => {
+                let modalLink = `<span class="cursor-pointer text-blue-600 hover:text-blue-800 font-black hover:underline transition-colors" title="Klicka för matchdetaljer!" onclick="openMatchDetailsModal('${r.id}')">${r.date}</span>`;
+
+                html += `
+                <tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors group">
+                    <td class="px-4 py-4 font-bold text-slate-400 text-center align-top">${i + 1}</td>
+                    <td class="px-4 py-4 font-bold text-slate-800 align-top">${r.home} <span class="text-slate-400 font-normal mx-1">vs</span> ${r.away}<br><span class="text-[10px] text-slate-500 uppercase block tracking-wider mt-1">${modalLink}</span></td>
+                    <td class="px-4 py-4 font-black text-slate-800 text-center align-top text-lg">${r.finalScore}</td>
+                    <td class="px-4 py-4 font-black text-rose-600 text-center text-xl align-top bg-rose-50/30">${r.swings}</td>
+                    <td class="px-4 py-4 text-xs align-top leading-relaxed font-mono text-slate-600">${r.log}</td>
+                </tr>`;
+            });
+        }
+        
+        document.getElementById('event-record-thead').innerHTML = `
+            <tr>
+                <th class="px-4 py-3 w-12 text-center text-slate-400">#</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Match & Datum</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs">Resultat</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs text-rose-600">Ledningsbyten</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Målförlopp</th>
+            </tr>`;
+        document.getElementById('event-record-tbody').innerHTML = html;
+        return; // Avbryt ordinarie loop!
+    }
+
+    // ==========================================
+    // 👑 SPECIALVY: EGOTRIPPEN (Mål i rad för klubben)
+    // ==========================================
+    if (view === 'consecutive_team_goals') {
+        
+        let locFilter = document.getElementById('event-location-filter');
+        if (locFilter) locFilter.classList.remove('hidden');
+
+        let teamStreaks = {}; 
+        let allStreaks = [];  
+
+        let sortedMatches = [...MATCH_DATA].sort((a, b) => {
+            let dA = a.Datum || "1900-01-01";
+            let dB = b.Datum || "1900-01-01";
+            return dA.localeCompare(dB);
+        });
+
+        sortedMatches.forEach(m => {
+            if (m.Annullerad) return;
+            if (!m.Målskyttar || m.Målskyttar.length === 0) return;
+
+            let loc = window.current_event_location || 'all';
+            let validHome = (loc === 'all' || loc === 'home');
+            let validAway = (loc === 'all' || loc === 'away');
+
+            let homeTeam = m.Hemmalag_Org || m.Hemmalag;
+            let awayTeam = m.Bortalag_Org || m.Bortalag;
+
+            let goals = [...m.Målskyttar].sort((a, b) => {
+                let minA = parseInt(String(a.minut).replace(/\\D/g, '')) || 999;
+                let minB = parseInt(String(b.minut).replace(/\\D/g, '')) || 999;
+                return minA - minB;
+            });
+
+            goals.forEach(g => {
+                let playerTeam = g.lag;
+                let isHomePlayer = (playerTeam === homeTeam);
+                
+                let isOwnGoal = (g.not && g.not.toLowerCase().includes('sjm')) || (g.innebord && g.innebord.toLowerCase().includes('sjm'));
+                
+                let benefitingTeam = isHomePlayer ? homeTeam : awayTeam;
+                if (isOwnGoal) {
+                    benefitingTeam = isHomePlayer ? awayTeam : homeTeam;
+                }
+
+                if (benefitingTeam === homeTeam && !validHome) return;
+                if (benefitingTeam === awayTeam && !validAway) return;
+
+                let scorerName = isOwnGoal ? "Självmål (Av motståndaren)" : (g.skytt_visning || g.skytt);
+                
+                if (!teamStreaks[benefitingTeam]) {
+                    teamStreaks[benefitingTeam] = { player: scorerName, count: 0, startDate: m.Datum, log: [] };
+                }
+                
+                let tracker = teamStreaks[benefitingTeam];
+                
+                // NYTT: Nu sparar vi loggen som objekt så vi har koll på Match ID!
+                let matchId = m.Match_ID || m.Matchnr;
+
+                if (tracker.player === scorerName) {
+                    tracker.count++;
+                    tracker.log.push({ date: m.Datum, matchId: matchId, min: g.minut });
+                    tracker.endDate = m.Datum;
+                } else {
+                    if (tracker.count >= 4 && tracker.player !== "Självmål (Av motståndaren)") {
+                        allStreaks.push({
+                            team: benefitingTeam,
+                            player: tracker.player,
+                            goals: tracker.count,
+                            span: Array.from(new Set(tracker.log.map(l => l.date))).length,
+                            log: tracker.log
+                        });
+                    }
+                    
+                    teamStreaks[benefitingTeam] = { 
+                        player: scorerName, 
+                        count: 1, 
+                        startDate: m.Datum,
+                        endDate: m.Datum,
+                        log: [{ date: m.Datum, matchId: matchId, min: g.minut }] 
+                    };
+                }
+            });
+        });
+
+        for (let team in teamStreaks) {
+            let tracker = teamStreaks[team];
+            if (tracker.count >= 4 && tracker.player !== "Självmål (Av motståndaren)") {
+                allStreaks.push({
+                    team: team, player: tracker.player, goals: tracker.count,
+                    span: Array.from(new Set(tracker.log.map(l => l.date))).length,
+                    log: tracker.log
+                });
+            }
+        }
+
+        allStreaks.sort((a, b) => b.goals - a.goals || b.span - a.span);
+        
+        let html = '';
+        if (allStreaks.length === 0) {
+            html = `<tr><td colspan="5" class="text-center py-8 text-slate-500 font-bold text-lg">Ingen spelare har gjort 4+ mål i rad för sitt lag.</td></tr>`;
+        } else {
+            allStreaks.forEach((r, i) => {
+                
+                // NYTT: Baka in modal-klicket i datumet när vi bygger stringen
+                let groupedLog = {};
+                r.log.forEach(entry => {
+                    let date = entry.date;
+                    if (!groupedLog[date]) groupedLog[date] = { matchId: entry.matchId, minutes: [] };
+                    groupedLog[date].minutes.push(entry.min.replace('+', '').replace(':', '')); // Rensar lite fula tecken
+                });
+                
+                let formattedLog = Object.keys(groupedLog).map(date => {
+                    let data = groupedLog[date];
+                    let clickableDate = `<span class="cursor-pointer text-blue-600 hover:text-blue-800 font-black hover:underline transition-colors" title="Klicka för matchdetaljer!" onclick="if(typeof openMatchDetailsModal !== 'undefined') openMatchDetailsModal('${data.matchId}')">${date}</span>`;
+                    return `${clickableDate} <span class="text-blue-400 font-bold text-[10px]">(${data.minutes.join(', ')})</span>`;
+                }).join(' <span class="text-slate-300 px-1 font-bold">➔</span> ');
+
+                html += `
+                <tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors group">
+                    <td class="px-4 py-4 font-bold text-slate-400 text-center align-top">${i + 1}</td>
+                    <td class="px-4 py-4 font-bold text-slate-800 align-top">${r.player} <span class="text-[10px] text-slate-500 uppercase block tracking-wider mt-1">${r.team}</span></td>
+                    <td class="px-4 py-4 font-black text-indigo-600 text-center text-xl align-top bg-indigo-50/30">${r.goals}</td>
+                    <td class="px-4 py-4 font-bold text-slate-500 text-center align-top">${r.span}</td>
+                    <td class="px-4 py-4 text-xs align-top leading-relaxed font-mono text-slate-600">${formattedLog}</td>
+                </tr>`;
+            });
+        }
+        
+        document.getElementById('event-record-thead').innerHTML = `
+            <tr>
+                <th class="px-4 py-3 w-12 text-center text-slate-400">#</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Målskytt & Klubb</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs text-indigo-600">Mål i rad</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs" title="Hur många unika matcher krävdes för sviten?">Matcher</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Sviten (Klicka på datum för matchfakta)</th>
+            </tr>`;
+        document.getElementById('event-record-tbody').innerHTML = html;
+        return; 
+    }
+
+    // ==========================================
+    // ⚔️ SPECIALVY: ENMANSARMÉN (Ensam målskytt i matchen)
+    // ==========================================
+    if (view === 'sole_scorer') {
+        
+        // Göm/Visa UI-Toggles (Standard: Visa Hemma/Borta)
+        let locFilter = document.getElementById('event-location-filter');
+        if (locFilter) locFilter.classList.remove('hidden');
+
+        let playerStats = {};
+
+        MATCH_DATA.forEach(m => {
+            if (m.Annullerad) return;
+            if (!m.Målskyttar || m.Målskyttar.length === 0) return;
+
+            let loc = window.current_event_location || 'all';
+            
+            let firstScorer = null;
+            let firstTeam = null;
+            let isSoleScorer = true;
+            let matchGoalsCount = m.Målskyttar.length;
+
+            // Kontrollera om exakt EN person gjorde alla mål i matchen
+            for (let i = 0; i < m.Målskyttar.length; i++) {
+                let g = m.Målskyttar[i];
+                let isOwnGoal = (g.not && g.not.toLowerCase().includes('sjm')) || (g.innebord && g.innebord.toLowerCase().includes('sjm'));
+                
+                // Om ett självmål är inblandat är personen inte "Ensam målskytt" rent tekniskt
+                if (isOwnGoal) {
+                    isSoleScorer = false;
+                    break;
+                }
+
+                let scorerName = g.skytt_visning || g.skytt;
+                
+                if (i === 0) {
+                    firstScorer = scorerName;
+                    firstTeam = g.lag;
+                } else {
+                    if (scorerName !== firstScorer) {
+                        isSoleScorer = false; // Fler än en målskytt identifierad!
+                        break;
+                    }
+                }
+            }
+
+            // Om spelaren var helt ensam om att göra mål i matchen:
+            if (isSoleScorer && firstScorer) {
+                let origH = m.Hemmalag_Org || m.Hemmalag;
+                let origB = m.Bortalag_Org || m.Bortalag;
+                let isHomeMatch = (firstTeam === origH);
+                
+                let validHome = (loc === 'all' || loc === 'home');
+                let validAway = (loc === 'all' || loc === 'away');
+
+                if ((isHomeMatch && validHome) || (!isHomeMatch && validAway)) {
+                    let pKey = firstScorer + '|' + firstTeam;
+                    if (!playerStats[pKey]) {
+                        playerStats[pKey] = { player: firstScorer, team: firstTeam, totalMatches: 0, totalGoals: 0, matches: [] };
+                    }
+                    
+                    let matchId = m.Match_ID || m.Matchnr;
+                    let hm = m.HM; let bm = m.BM;
+                    
+                    playerStats[pKey].totalMatches++;
+                    playerStats[pKey].totalGoals += matchGoalsCount;
+                    
+                    playerStats[pKey].matches.push({ 
+                        date: m.Datum, 
+                        id: matchId, 
+                        score: `${hm}-${bm}`, 
+                        goals: matchGoalsCount 
+                    });
+                }
+            }
+        });
+
+        // Konvertera till array och sortera: Flest "Enmansarmé"-matcher först
+        let results = Object.values(playerStats).sort((a, b) => b.totalMatches - a.totalMatches || b.totalGoals - a.totalGoals);
+        
+        let html = '';
+        if (results.length === 0) {
+            html = `<tr><td colspan="5" class="text-center py-8 text-slate-500 font-bold text-lg">Inga spelare hittades för detta kriterium.</td></tr>`;
+        } else {
+            results.forEach((r, i) => {
+                
+                // Sortera spelarens matcher så den nyaste ligger först i loggen
+                r.matches.sort((a, b) => new Date(b.date) - new Date(a.date));
+
+                // Skapa en snygg historik-logg med klickbara matchlänkar till modalen
+                let formattedLog = r.matches.map(match => {
+                    let clickableDate = `<span class="cursor-pointer text-blue-600 hover:text-blue-800 font-black hover:underline transition-colors" title="Klicka för matchdetaljer!" onclick="if(typeof openMatchDetailsModal !== 'undefined') openMatchDetailsModal('${match.id}')">${match.date}</span>`;
+                    return `${clickableDate} <span class="text-slate-500 font-bold text-[10px]">(${match.score})</span>`;
+                }).join(' <span class="text-slate-300 px-1 font-black">|</span> ');
+
+                html += `
+                <tr class="hover:bg-slate-50 border-b border-slate-100 transition-colors group">
+                    <td class="px-4 py-4 font-bold text-slate-400 text-center align-top">${i + 1}</td>
+                    <td class="px-4 py-4 font-bold text-slate-800 align-top whitespace-nowrap">${r.player} <span class="text-[10px] text-slate-500 uppercase block tracking-wider mt-1">${r.team}</span></td>
+                    <td class="px-4 py-4 font-black text-rose-600 text-center text-xl align-top bg-rose-50/30">${r.totalMatches}</td>
+                    <td class="px-4 py-4 font-bold text-slate-500 text-center align-top">${r.totalGoals}</td>
+                    <td class="px-4 py-4 text-[11px] align-top leading-relaxed font-mono text-slate-600">${formattedLog}</td>
+                </tr>`;
+            });
+        }
+        
+        document.getElementById('event-record-thead').innerHTML = `
+            <tr>
+                <th class="px-4 py-3 w-12 text-center text-slate-400">#</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Målskytt & Klubb</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs text-rose-600" title="Antal matcher där spelaren gjorde matchens SAMTLIGA mål">Enmans-Matcher</th>
+                <th class="px-4 py-3 text-center uppercase tracking-wider text-xs" title="Totalt antal mål gjorda i dessa matcher">Mål i dessa</th>
+                <th class="px-4 py-3 text-left uppercase tracking-wider text-xs">Matchhistorik (Klicka på datum för info)</th>
+            </tr>`;
+        document.getElementById('event-record-tbody').innerHTML = html;
+        return; 
+    }
+
+    if (view === 'most_goals') {
+        list = list.filter(p => p.mal > 0).sort((a, b) => b.mal - a.mal || b.mal_matcher.size - a.mal_matcher.size);
+        sortKey = 'mal';
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Matcher m. mål</th><th class="px-4 py-3 text-right text-blue-300">Totalt Mål</th></tr>`;
+    } else if (view === 'most_gwg') {
+        list = list.filter(p => p.gwg > 0).sort((a, b) => b.gwg - a.gwg || b.mal - a.mal);
+        sortKey = 'gwg'; valColor = "text-amber-600";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt Mål</th><th class="px-4 py-3 text-right text-amber-300">GWG</th></tr>`;
+    } else if (view === 'most_penalties') {
+        list = list.filter(p => p.straff > 0).sort((a, b) => b.straff - a.straff || b.mal - a.mal);
+        sortKey = 'straff'; valColor = "text-slate-700";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt Mål</th><th class="px-4 py-3 text-right text-slate-300">Straffmål</th></tr>`;
+    } else if (view === 'most_own_goals') {
+        list = list.filter(p => p.sjm > 0).sort((a, b) => b.sjm - a.sjm);
+        sortKey = 'sjm'; valColor = "text-rose-600";
+        // NYTT: Nu har vi TVÅ kolumner för klubbarna!
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3 text-rose-300">Syndabock</th><th class="px-4 py-3">Drabbad Klubb</th><th class="px-4 py-3">Fick målet tillgodo</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-right text-rose-300">Självmål</th></tr>`;
+    } else if (view === 'most_red_cards') {
+        list = list.filter(p => p.utv > 0).sort((a, b) => b.utv - a.utv || b.mal - a.mal);
+        sortKey = 'utv'; valColor = "text-rose-800";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center" title="Gjorda mål i samma match som utvisningen skedde">Mål (I samma match)</th><th class="px-4 py-3 text-right text-rose-300">Utvisningar</th></tr>`;
+    } else if (view === 'most_matches_scored') {
+        list = list.filter(p => p.mal_matcher.size > 0).sort((a, b) => b.mal_matcher.size - a.mal_matcher.size || b.mal - a.mal);
+        sortKey = 'mal_matcher'; valColor = "text-emerald-600";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt Mål</th><th class="px-4 py-3 text-right text-emerald-300">Målmatcher</th></tr>`;
+    } else if (view === 'most_clubs_scored') {
+        list = list.filter(p => p.mal > 0 && p.klubbar.size > 1).sort((a, b) => b.klubbar.size - a.klubbar.size || b.mal - a.mal);
+        sortKey = 'klubbar'; valColor = "text-indigo-600";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt Mål</th><th class="px-4 py-3">Representerade Klubbar</th><th class="px-4 py-3 text-right text-indigo-300">Antal Klubbar</th></tr>`;
+    } else if (view === 'tiebreaker') {
+        list = list.filter(p => p.tiebreaker > 0).sort((a, b) => b.tiebreaker - a.tiebreaker || b.gwg - a.gwg);
+        sortKey = 'tiebreaker'; valColor = "text-orange-600";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt GWG</th><th class="px-4 py-3 text-right text-orange-500">Direkt Avgörande</th></tr>`;
+    } else if (view === 'equalizer') {
+        list = list.filter(p => p.equalizer > 0).sort((a, b) => b.equalizer - a.equalizer || b.mal - a.mal);
+        sortKey = 'equalizer'; valColor = "text-emerald-500";
+        theadHtml = `<tr><th class="px-4 py-3 w-12 text-center">#</th><th class="px-4 py-3">Spelare</th><th class="px-4 py-3">Klubb(ar)</th><th class="px-4 py-3 text-center">Aktiv</th><th class="px-4 py-3 text-center">Totalt Mål</th><th class="px-4 py-3 text-right text-emerald-400">Poängräddningar</th></tr>`;
+    }
+
+    document.getElementById('event-record-thead').innerHTML = theadHtml;
+    
+    let tbodyHtml = list.slice(0, 50).map((item, index) => {
+        let safeName = String(item.rawName || item.name || "").replace(/'/g, "\\'").replace(/"/g, "&quot;");
+        let clubsStr = Array.from(item.klubbar || []).join(', '); 
+        
+        let sjmDrabbad = '-';
+        let sjmGynnad = '-';
+        let utvKlubb = '-';
+
+        // ==========================================
+        // DYNAMISK SÖKNING I RÅDATAN (Löser båda problemen samtidigt!)
+        // ==========================================
+        if (typeof MATCH_DATA !== 'undefined') {
+            let drabbade = new Set();
+            let gynnade = new Set();
+            let utvKlubbar = new Set();
+            
+            let searchName = String(item.rawName || item.name || "").trim().toLowerCase();
+            
+            MATCH_DATA.forEach(match => {
+                // A. SÖK EFTER SJÄLVMÅL
+                if (view === 'most_own_goals' && match.Målskyttar) {
+                    match.Målskyttar.forEach(g => {
+                        let note = String(g.not || "").toLowerCase();
+                        let skytt = String(g.skytt || g.skytt_visning || "").toLowerCase();
+                        
+                        let isOwnGoal = note.includes('självm') || note.includes('sjm') || skytt.includes('självm');
+                        
+                        if (isOwnGoal && (note.includes(searchName) || skytt.includes(searchName))) {
+                            let gynnad = String(g.lag || "").trim();
+                            if (gynnad) gynnade.add(gynnad);
+                            
+                            let hemma = String(match.Hemmalag || "").trim();
+                            let borta = String(match.Bortalag || "").trim();
+                            let drabbad = (gynnad === hemma) ? borta : hemma;
+                            if (drabbad) drabbade.add(drabbad);
+                        }
+                    });
+                }
+                
+                // B. SÖK EFTER UTVISNINGAR (Läser direkt ur matchens röda kort!)
+                if (view === 'most_red_cards' && match.Utvisningar) {
+                    match.Utvisningar.forEach(u => {
+                        let uNamn = String(u.Namn || "").trim().toLowerCase();
+                        // Tvätta bort årtal i utvisningsnamnet ifall de finns
+                        uNamn = uNamn.replace(/\\s*\\(\\d{4}\\)$/, '').trim();
+                        
+                        if (uNamn === searchName) {
+                            let klubb = String(u.Klubb || "").trim();
+                            if (klubb) utvKlubbar.add(klubb);
+                        }
+                    });
+                }
+            });
+            
+            // Spara resultaten om vi hittade något!
+            if (view === 'most_own_goals') {
+                if (drabbade.size > 0) sjmDrabbad = Array.from(drabbade).filter(c => c).join(', ');
+                if (gynnade.size > 0) sjmGynnad = Array.from(gynnade).filter(c => c).join(', ');
+            }
+            if (view === 'most_red_cards' && utvKlubbar.size > 0) {
+                utvKlubb = Array.from(utvKlubbar).filter(c => c).join(', ');
+            }
+        }
+        // ==========================================
+        
+        // --- AKTIVA ÅR ---
+        let yearsArr = Array.from(item.years || []).filter(y => !isNaN(y));
+        let activeStr = "-";
+        if (yearsArr.length > 0) {
+            let minY = Math.min(...yearsArr);
+            let maxY = Math.max(...yearsArr);
+            activeStr = minY === maxY ? `${minY}` : `${minY}-${maxY}`;
+        }
+        
+        let primaryVal = (sortKey === 'mal_matcher' || sortKey === 'klubbar') ? (item[sortKey] ? item[sortKey].size : 0) : (item[sortKey] || 0);
+        
+        let clickAction = `window.openScorerModal('${safeName}')`;
+        
+        // Om vi kollar på Motståndarskräcken ska vi öppna den nya modalen!
+        if (view === 'unique_opponents') {
+            clickAction = `window.openOpponentTerrorModal('${safeName}')`;
+        }
+        
+        let trStart = `<tr onclick="${clickAction}" class="border-b border-slate-100 hover:bg-slate-50 transition-colors cursor-pointer group">
+            <td class="px-4 py-3 text-center font-bold text-slate-400 group-hover:text-slate-600">${index + 1}</td>
+            <td class="px-4 py-3 font-bold text-slate-800 group-hover:text-blue-600">${item.name || item.rawName}</td>`;
+
+        if (view === 'most_goals' || view === 'most_matches_scored') {
+            let secondary = view === 'most_goals' ? (item.mal_matcher ? item.mal_matcher.size : 0) : (item.mal || 0);
+            return trStart + `
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[150px]">${clubsStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${secondary}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+                
+        } else if (view === 'most_clubs_scored') {
+            return trStart + `
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${item.mal || 0}</td>
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[200px]">${clubsStr}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+                
+        } else if (view === 'most_own_goals') {
+            return trStart + `
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[120px]">${sjmDrabbad}</td>
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[120px]">${sjmGynnad}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+                
+        } else if (view === 'most_red_cards') {
+            return trStart + `
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[150px]">${utvKlubb}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-amber-700">${item.mal_i_utv_matcher > 0 ? item.mal_i_utv_matcher : '-'}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+                
+        } else if (view === 'tiebreaker' || view === 'equalizer') {
+            let secondaryVal = view === 'tiebreaker' ? (item.gwg || 0) : (item.mal || 0);
+            return trStart + `
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[150px]">${clubsStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${secondaryVal}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+                
+        } else {
+            return trStart + `
+                <td class="px-4 py-3 text-xs font-semibold text-slate-500 whitespace-normal min-w-[150px]">${clubsStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${activeStr}</td>
+                <td class="px-4 py-3 text-center font-medium text-slate-500">${item.mal || 0}</td>
+                <td class="px-4 py-3 text-right font-black text-lg ${valColor}">${primaryVal}</td></tr>`;
+        }
+    }).join('');
+
+    document.getElementById('event-record-tbody').innerHTML = tbodyHtml;
+};
+
+        // 1. Funktion som letar upp alla unika arenor och fyller rullistan
+// 1. Funktion som letar upp arenor baserat på valt perspektiv
+window.populateArenaDropdown = function() {
+    let perspective = document.getElementById('arena-perspective').value;
+    let dropdownItems = new Set();
+    
+    MATCH_DATA.forEach(m => {
+        if (m.Annullerad) return;
+
+        // Om vi kollar från lagets perspektiv, samla alla hemmalag
+        if (perspective === "Lag") {
+            let t = m.Hemmalag_Org || m.Hemmalag;
+            if (t && t.trim() !== "") dropdownItems.add(t.trim());
+        } 
+        // Annars, samla arenor/orter som vanligt
+        else {
+            let val = m[perspective]; 
+            if (val && val.trim() !== "" && !val.toLowerCase().includes("okänd") && !val.toLowerCase().includes("nan")) {
+                dropdownItems.add(val.trim());
+            }
+        }
+    });
+
+    let sortedItems = Array.from(dropdownItems).sort();
+    let dropdown = document.getElementById('arena-dropdown');
+    
+    let defaultText = "-- Välj Arena --";
+    if (perspective === "Ort") defaultText = "-- Välj Ort --";
+    if (perspective === "Lag") defaultText = "-- Välj Klubb --";
+    
+    if(dropdown) {
+        dropdown.innerHTML = `<option value="ALLA">${defaultText}</option>` + 
+            sortedItems.map(a => `<option value="${a}">${a}</option>`).join('');
+    }
+    
+    window.renderArenaRecords();
+};
+
+// 2. Huvudfunktionen som räknar ut lagens facit och målskillnad (Nu med Publiksnitt!)
+window.renderArenaRecords = function() {
+    let perspective = document.getElementById('arena-perspective').value;
+    let selectedTarget = document.getElementById('arena-dropdown').value;
+    
+    let thead = document.getElementById('arena-record-thead');
+    let tbody = document.getElementById('arena-record-tbody');
+    let summaryBox = document.getElementById('arena-summary-box');
+    let aliasesInfo = document.getElementById('arena-aliases-info');
+    if (aliasesInfo) aliasesInfo.classList.add('hidden');
+    
+    if (!selectedTarget || selectedTarget === "ALLA") {
+        thead.innerHTML = "";
+        let msg = "Välj ett alternativ i listan ovan.";
+        if (perspective === "Ort") msg = "Välj en ort i listan ovan.";
+        if (perspective === "Lag") msg = "Välj en klubb i listan ovan.";
+        
+        tbody.innerHTML = `<tr><td colspan="5" class="text-center p-8 text-slate-500 font-semibold">${msg}</td></tr>`;
+        if (summaryBox) summaryBox.classList.add('hidden');
+        return;
+    }
+
+    let isTeamPerspective = (perspective === "Lag");
+
+    // Informationsruta om sammanslagen arenadata
+    if (!isTeamPerspective && (perspective === 'Arena_Nuvarande' || perspective === 'Ort')) {
+        let usedNames = new Set();
+        MATCH_DATA.forEach(m => {
+            if (m.Annullerad) return;
+            if (m[perspective] && m[perspective].trim() === selectedTarget && m.Arena_Historisk) {
+                usedNames.add(m.Arena_Historisk);
+            }
+        });
+        if (usedNames.size > 1 && aliasesInfo) {
+            let prefix = perspective === 'Ort' ? 'Denna ort' : 'Denna arena';
+            aliasesInfo.innerHTML = `
+                <div class="flex items-start gap-2">
+                    <span class="text-blue-600 font-black text-lg leading-none">💡</span>
+                    <div>
+                        <span class="font-bold text-blue-900">Sammanslagen data:</span> ${prefix} inkluderar resultat från följande historiska arenanamn: 
+                        <span class="font-semibold text-blue-700">${Array.from(usedNames).join(', ')}</span>.
+                    </div>
+                </div>`;
+            aliasesInfo.classList.remove('hidden');
+        }
+    }
+
+    // --- RÄKNARE ---
+    let totalMatches = 0; let totalGoals = 0; let homeWins = 0;
+    let resultsCounter = {};
+    let totalPublik = 0; let matchesWithPublik = 0;
+    
+    // Vi lagrar antingen { "Bortalag" : stats } ELLER { "Arena" : stats }
+    let listData = {}; 
 
     MATCH_DATA.forEach(m => {
         if (m.Annullerad) return;
         
-        let val = m[perspective];
-        if (!val || val.trim() !== selectedArena) return;
+        let homeTeam = m.Hemmalag_Org || m.Hemmalag;
+        let awayTeam = m.Bortalag_Org || m.Bortalag;
+        
+        // Matchningslogik
+        if (isTeamPerspective) {
+            // Om vi kollar lag: Matchen är bara intressant om vald klubb är HEMMALAG
+            if (!homeTeam || homeTeam.trim() !== selectedTarget) return;
+        } else {
+            // Om vi kollar arena/ort: Matchen måste ha spelats på vald plats
+            let val = m[perspective];
+            if (!val || val.trim() !== selectedTarget) return;
+        }
 
-        // Skottsäker konvertering av mål till Base-10 heltal!
         let hm = parseInt(m.HM, 10);
         let bm = parseInt(m.BM, 10);
         if (isNaN(hm) || isNaN(bm)) return;
+
+        totalMatches++;
+        totalGoals += (hm + bm);
+        if (hm > bm) homeWins++;
+        let resString = `${hm}-${bm}`;
+        resultsCounter[resString] = (resultsCounter[resString] || 0) + 1;
+
+        let pubStr = String(m.Publik || m.Publiksiffra || '').replace(/\\s/g, '');
+        let pubNum = parseInt(pubStr, 10);
+        if (!isNaN(pubNum)) { totalPublik += pubNum; matchesWithPublik++; }
 
         let matchYear = 9999; 
         if (m.Matchdatum) {
@@ -4985,74 +16899,131 @@ window.renderArenaRecords = function() {
         }
         if (matchYear === 9999 && m.År) matchYear = parseInt(m.År);
 
-        let homeTeam = m.Hemmalag_Org || m.Hemmalag;
-        let awayTeam = m.Bortalag_Org || m.Bortalag;
-
-        const logTeam = (tName, isHome, goalsFor, goalsAgainst) => {
-            if (!teams[tName]) {
-                teams[tName] = { hM: 0, hW: 0, hD: 0, hL: 0, hGF: 0, hGA: 0, aM: 0, aW: 0, aD: 0, aL: 0, aGF: 0, aGA: 0, firstY: matchYear, lastY: (matchYear===9999 ? 0 : matchYear) };
+        const logRecord = (key, isHomeForTeam, goalsFor, goalsAgainst) => {
+            if (!listData[key]) {
+                listData[key] = { hM: 0, hW: 0, hD: 0, hL: 0, hGF: 0, hGA: 0, aM: 0, aW: 0, aD: 0, aL: 0, aGF: 0, aGA: 0, firstY: matchYear, lastY: (matchYear===9999 ? 0 : matchYear) };
             }
-            
             if (matchYear !== 9999 && !isNaN(matchYear)) {
-                if (teams[tName].firstY === 9999 || matchYear < teams[tName].firstY) teams[tName].firstY = matchYear;
-                if (matchYear > teams[tName].lastY) teams[tName].lastY = matchYear;
+                if (listData[key].firstY === 9999 || matchYear < listData[key].firstY) listData[key].firstY = matchYear;
+                if (matchYear > listData[key].lastY) listData[key].lastY = matchYear;
             }
 
-            if (isHome) {
-                teams[tName].hM++;
-                teams[tName].hGF += goalsFor;
-                teams[tName].hGA += goalsAgainst;
-                if (goalsFor > goalsAgainst) teams[tName].hW++;
-                else if (goalsFor === goalsAgainst) teams[tName].hD++;
-                else teams[tName].hL++;
+            if (isHomeForTeam) {
+                listData[key].hM++; listData[key].hGF += goalsFor; listData[key].hGA += goalsAgainst;
+                if (goalsFor > goalsAgainst) listData[key].hW++; else if (goalsFor === goalsAgainst) listData[key].hD++; else listData[key].hL++;
             } else {
-                teams[tName].aM++;
-                teams[tName].aGF += goalsFor;
-                teams[tName].aGA += goalsAgainst;
-                if (goalsFor > goalsAgainst) teams[tName].aW++;
-                else if (goalsFor === goalsAgainst) teams[tName].aD++;
-                else teams[tName].aL++;
+                listData[key].aM++; listData[key].aGF += goalsFor; listData[key].aGA += goalsAgainst;
+                if (goalsFor > goalsAgainst) listData[key].aW++; else if (goalsFor === goalsAgainst) listData[key].aD++; else listData[key].aL++;
             }
         };
 
-        logTeam(homeTeam, true, hm, bm);
-        logTeam(awayTeam, false, bm, hm);
+        // Om Lag-perspektiv: Lagra statistik under arenans namn (använder Historiskt namn om det finns)
+        if (isTeamPerspective) {
+            let arenaName = m.Arena_Historisk || m.Arena_Nuvarande || "Okänd Arena";
+            // Kasta in datan i "Hemma"-korgen för denna arena
+            logRecord(arenaName, true, hm, bm);
+        } 
+        // Annars (Arena-perspektiv): Lagra statistik under respektive lag
+        else {
+            logRecord(homeTeam, true, hm, bm);
+            logRecord(awayTeam, false, bm, hm);
+        }
     });
 
-    let list = [];
-    for (let t in teams) {
-        let d = teams[t];
+    // --- RITA UT SUMMARY BOX ---
+    if (summaryBox && totalMatches > 0) {
+        let avgGoals = (totalGoals / totalMatches).toFixed(2);
+        let mostCommonResult = ""; let maxResCount = 0;
+        for (let r in resultsCounter) { if (resultsCounter[r] > maxResCount) { maxResCount = resultsCounter[r]; mostCommonResult = r; } }
+        let avgPublik = matchesWithPublik > 0 ? Math.round(totalPublik / matchesWithPublik) : 0;
+        
+        let matchesDisplay = totalMatches.toLocaleString('sv-SE');
+        let goalsDisplay = totalGoals.toLocaleString('sv-SE');
+        let avgPublikDisplay = avgPublik > 0 ? avgPublik.toLocaleString('sv-SE') : 'Saknas';
+
+        summaryBox.className = "mb-4 grid grid-cols-2 lg:grid-cols-5 gap-4";
+        summaryBox.innerHTML = `
+            <div class="bg-indigo-50 border border-indigo-100 rounded-xl p-4 shadow-sm flex flex-col justify-center items-center text-center">
+                <span class="text-xs font-bold text-indigo-500 uppercase tracking-wider mb-1">${isTeamPerspective ? "Hemmamatcher" : "Matcher"}</span>
+                <span class="text-2xl font-black text-indigo-900">${matchesDisplay}</span>
+            </div>
+            <div class="bg-blue-50 border border-blue-100 rounded-xl p-4 shadow-sm flex flex-col justify-center items-center text-center">
+                <span class="text-xs font-bold text-blue-500 uppercase tracking-wider mb-1">Totalt Mål</span>
+                <span class="text-2xl font-black text-blue-900">${goalsDisplay}</span>
+            </div>
+            <div class="bg-emerald-50 border border-emerald-100 rounded-xl p-4 shadow-sm flex flex-col justify-center items-center text-center">
+                <span class="text-xs font-bold text-emerald-600 uppercase tracking-wider mb-1">Målsnitt</span>
+                <span class="text-2xl font-black text-emerald-900">${avgGoals}</span>
+            </div>
+            <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col justify-center items-center text-center">
+                <span class="text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Vanligaste Res.</span>
+                <span class="text-2xl font-black text-slate-800">${mostCommonResult} <span class="text-xs font-bold text-slate-400">(${maxResCount} st)</span></span>
+            </div>
+            <div class="bg-orange-50 border border-orange-100 rounded-xl p-4 shadow-sm flex flex-col justify-center items-center text-center">
+                <span class="text-xs font-bold text-orange-600 uppercase tracking-wider mb-1">${isTeamPerspective ? "Hemmasnitt" : "Publiksnitt"}</span>
+                <span class="text-2xl font-black text-orange-900">${avgPublikDisplay}</span>
+            </div>
+        `;
+        summaryBox.classList.remove('hidden');
+    } else if (summaryBox) {
+        summaryBox.classList.add('hidden');
+    }
+
+    // --- BYGG TABELLEN ---
+    let sortedList = [];
+    for (let key in listData) {
+        let d = listData[key];
         let totalM = d.hM + d.aM;
         let y1 = d.firstY, y2 = d.lastY;
         let activeStr = (y1 === 9999 || isNaN(y1)) ? "-" : (y1 === y2 ? y1 : `${y1} - ${y2}`);
-        list.push({ team: t, totalM: totalM, ...d, activeStr: activeStr });
+        sortedList.push({ name: key, totalM: totalM, ...d, activeStr: activeStr });
     }
+    sortedList.sort((a, b) => b.totalM - a.totalM);
 
-    list.sort((a, b) => b.totalM - a.totalM);
-
-    thead.innerHTML = `
-        <tr>
-            <th class="px-4 py-3 font-semibold text-left">Lag</th>
-            <th class="px-4 py-3 font-semibold text-center">Tidsperiod</th>
-            <th class="px-4 py-3 font-semibold text-center">Totalt Matcher</th>
-            <th class="px-4 py-3 font-semibold text-center text-blue-600">Hemmafacit (V-O-F) <span class="text-slate-400 font-normal ml-1">Mål</span></th>
-            <th class="px-4 py-3 font-semibold text-center text-red-500">Bortafacit (V-O-F) <span class="text-slate-400 font-normal ml-1">Mål</span></th>
-        </tr>
-    `;
-
-    tbody.innerHTML = list.map(item => `
-        <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-            <td class="px-4 py-2 font-bold text-slate-800">${item.team}</td>
-            <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.activeStr}</td>
-            <td class="px-4 py-2 text-center font-black text-slate-600">${item.totalM}</td>
-            <td class="px-4 py-2 text-center font-semibold text-slate-600 whitespace-nowrap">
-                ${item.hM > 0 ? `<span class="text-blue-600">${item.hW}</span>-<span class="text-slate-400">${item.hD}</span>-<span class="text-red-400">${item.hL}</span> <span class="text-xs text-slate-500 font-bold ml-2 tracking-tighter">(${item.hGF}-${item.hGA})</span>` : '<span class="text-slate-300">-</span>'}
-            </td>
-            <td class="px-4 py-2 text-center font-semibold text-slate-600 whitespace-nowrap">
-                ${item.aM > 0 ? `<span class="text-blue-600">${item.aW}</span>-<span class="text-slate-400">${item.aD}</span>-<span class="text-red-400">${item.aL}</span> <span class="text-xs text-slate-500 font-bold ml-2 tracking-tighter">(${item.aGF}-${item.aGA})</span>` : '<span class="text-slate-300">-</span>'}
-            </td>
-        </tr>
-    `).join('');
+    // Byt kolumnrubriker beroende på perspektiv
+    if (isTeamPerspective) {
+        thead.innerHTML = `
+            <tr>
+                <th class="px-4 py-3 font-semibold text-left">Hemmaarena</th>
+                <th class="px-4 py-3 font-semibold text-center">Tidsperiod</th>
+                <th class="px-4 py-3 font-semibold text-center">Antal Matcher</th>
+                <th class="px-4 py-3 font-semibold text-center text-blue-600">Lagets Facit (V-O-F) <span class="text-slate-400 font-normal ml-1">Mål</span></th>
+            </tr>
+        `;
+        tbody.innerHTML = sortedList.map(item => `
+            <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                <td class="px-4 py-2 font-bold text-slate-800">${item.name}</td>
+                <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.activeStr}</td>
+                <td class="px-4 py-2 text-center font-black text-slate-600">${item.totalM}</td>
+                <td class="px-4 py-2 text-center font-semibold text-slate-600 whitespace-nowrap">
+                    ${item.hM > 0 ? `<span class="text-blue-600">${item.hW}</span>-<span class="text-slate-400">${item.hD}</span>-<span class="text-red-400">${item.hL}</span> <span class="text-xs text-slate-500 font-bold ml-2 tracking-tighter">(${item.hGF}-${item.hGA})</span>` : '<span class="text-slate-300">-</span>'}
+                </td>
+            </tr>
+        `).join('');
+    } else {
+        thead.innerHTML = `
+            <tr>
+                <th class="px-4 py-3 font-semibold text-left">Lag</th>
+                <th class="px-4 py-3 font-semibold text-center">Tidsperiod</th>
+                <th class="px-4 py-3 font-semibold text-center">Totalt Matcher</th>
+                <th class="px-4 py-3 font-semibold text-center text-blue-600">Hemmafacit (V-O-F) <span class="text-slate-400 font-normal ml-1">Mål</span></th>
+                <th class="px-4 py-3 font-semibold text-center text-red-500">Bortafacit (V-O-F) <span class="text-slate-400 font-normal ml-1">Mål</span></th>
+            </tr>
+        `;
+        tbody.innerHTML = sortedList.map(item => `
+            <tr class="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                <td class="px-4 py-2 font-bold text-slate-800">${item.name}</td>
+                <td class="px-4 py-2 text-center font-mono text-slate-500 text-xs">${item.activeStr}</td>
+                <td class="px-4 py-2 text-center font-black text-slate-600">${item.totalM}</td>
+                <td class="px-4 py-2 text-center font-semibold text-slate-600 whitespace-nowrap">
+                    ${item.hM > 0 ? `<span class="text-blue-600">${item.hW}</span>-<span class="text-slate-400">${item.hD}</span>-<span class="text-red-400">${item.hL}</span> <span class="text-xs text-slate-500 font-bold ml-2 tracking-tighter">(${item.hGF}-${item.hGA})</span>` : '<span class="text-slate-300">-</span>'}
+                </td>
+                <td class="px-4 py-2 text-center font-semibold text-slate-600 whitespace-nowrap">
+                    ${item.aM > 0 ? `<span class="text-blue-600">${item.aW}</span>-<span class="text-slate-400">${item.aD}</span>-<span class="text-red-400">${item.aL}</span> <span class="text-xs text-slate-500 font-bold ml-2 tracking-tighter">(${item.aGF}-${item.aGA})</span>` : '<span class="text-slate-300">-</span>'}
+                </td>
+            </tr>
+        `).join('');
+    }
 };
 
         // Körs automatiskt när HTML och all statisk data har laddats
@@ -5066,21 +17037,36 @@ window.addEventListener('DOMContentLoaded', (event) => {
 // INJICERA SÄSONGENS PROFILER I RULLISTAN (SUPERETTAN)
 // ==========================================
 window.addEventListener('DOMContentLoaded', () => {
-    // Vi väntar lite (1 sekund) så att grundkoden hinner fylla listan med vanliga lag först
+    // Vi väntar lite (1 sekund) så att grundkoden hinner fylla listorna med vanliga lag först
     setTimeout(() => {
-        const select = document.getElementById('streaks-team');
-        if (select) {
-            const optgroup = document.createElement('optgroup');
-            optgroup.label = "--- SÄSONGENS PROFILER ---";
-            optgroup.innerHTML = `
-                <option value="PROFILE_CHAMPS" class="font-bold text-amber-700">⬆️ Till Allsvenskan</option>
-                <option value="PROFILE_DEFENDING" class="font-bold text-blue-700">⬇️ Från Allsvenskan</option>
-                <option value="PROFILE_PROMOTED" class="font-bold text-emerald-700">⭐ Nykomlingar (Underifrån)</option>
-                <option value="PROFILE_RELEGATED" class="font-bold text-rose-700">🔻 Nedflyttade</option>
-            `;
-            select.appendChild(optgroup);
-        }
-    }, 1000); 
+        ['streaks-team', 'records-team'].forEach(selectId => {
+            const select = document.getElementById(selectId);
+            if (select) {
+                const optgroup = document.createElement('optgroup');
+                optgroup.label = "--- SÄSONGENS PROFILER ---";
+                optgroup.innerHTML = `
+                    <option value="PROFILE_CHAMPS" class="font-bold text-amber-700">⬆️ Till Allsvenskan</option>
+                    <option value="PROFILE_DEFENDING" class="font-bold text-blue-700">⬇️ Från Allsvenskan</option>
+                    <option value="PROFILE_PROMOTED" class="font-bold text-emerald-700">⭐ Nykomlingar (Underifrån)</option>
+                    <option value="PROFILE_RELEGATED" class="font-bold text-rose-700">🔻 Nedflyttade</option>
+                `;
+                if (select.options.length > 1) {
+                    // 1. Samla alla befintliga lag-options (utom första "Alla lag"-valet)
+                    const teamGroup = document.createElement('optgroup');
+                    teamGroup.label = "--- ENSKILDA LAG ---";
+
+                    const existingTeams = Array.from(select.options).slice(1);
+                    existingTeams.forEach(opt => teamGroup.appendChild(opt));
+
+                    // 2. Lägg in Profilerna först, och sedan Enskilda lag direkt under
+                    select.appendChild(optgroup);
+                    select.appendChild(teamGroup);
+                } else {
+                    select.appendChild(optgroup);
+                }
+            }
+        });
+    }, 1000);
 });
 // --- SKOTTSÄKER EVENT LISTENER FÖR SPELPLATS-MENYN ---
 document.addEventListener('DOMContentLoaded', function() {
@@ -5107,6 +17093,553 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 });
+
+// ==========================================
+// SKYTTELIGAN: DYNAMISKA FILTER
+// ==========================================
+
+function updateTsTimeValues() {
+    let type = document.getElementById('ts-time-type').value; // 'season' eller 'decade'
+    let valSelect = document.getElementById('ts-time-value');
+    if(!valSelect || typeof MATCH_DATA === 'undefined') return;
+
+    let uniqueVals = new Set();
+    
+    MATCH_DATA.forEach(m => {
+        if(m.Annullerad) return;
+        if (type === 'season') {
+            let s = String(m.Säs || m.Säsnr || '').replace(/\\.0$/, '').trim();
+            if(s) uniqueVals.add(s);
+        } else {
+            let y = parseInt(String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim(), 10);
+            if(!isNaN(y)) uniqueVals.add(Math.floor(y / 10) * 10);
+        }
+    });
+
+    let sorted = Array.from(uniqueVals).sort((a,b) => b - a); // Nyast överst
+    valSelect.innerHTML = '';
+    
+    sorted.forEach(v => {
+        let opt = document.createElement('option');
+        opt.value = v;
+        if (type === 'season') {
+            opt.textContent = typeof getSeasonName === 'function' ? getSeasonName(v) : v;
+            if (opt.textContent === String(v) && /^\\d{4}$/.test(v)) {
+                let num = parseInt(v, 10);
+                if (num <= 1957) opt.textContent = num + "/" + (num + 1).toString().slice(2);
+            }
+        } else {
+            opt.textContent = v + "-talet";
+        }
+        valSelect.appendChild(opt);
+    });
+
+    updateTsClubs(); // Fyll på klubbarna för det översta tidsvalet
+}
+
+function updateTsClubs() {
+    let type = document.getElementById('ts-time-type').value;
+    let timeVal = document.getElementById('ts-time-value').value;
+    let clubSelect = document.getElementById('ts-club-value');
+    if(!clubSelect || typeof MATCH_DATA === 'undefined') return;
+
+    let clubs = new Set();
+    MATCH_DATA.forEach(m => {
+        if(m.Annullerad) return;
+        let matchTime = null;
+        
+        if (type === 'season') {
+            matchTime = String(m.Säs || m.Säsnr || '').replace(/\\.0$/, '').trim();
+        } else {
+            let y = parseInt(String(m.År || m.Säsong || '').replace(/\\.0$/, '').trim(), 10);
+            if(!isNaN(y)) matchTime = String(Math.floor(y / 10) * 10);
+        }
+
+        // Om matchen spelades under vald tid, spara lagen!
+        if (matchTime === String(timeVal)) {
+            if(m.Hemmalag) clubs.add(m.Hemmalag.trim());
+            if(m.Bortalag) clubs.add(m.Bortalag.trim());
+        }
+    });
+
+    let sortedClubs = Array.from(clubs).sort((a,b) => a.localeCompare(b, 'sv'));
+    let prevSelection = clubSelect.value;
+
+    clubSelect.innerHTML = '<option value="ALL">Alla Klubbar (Valfri)</option>';
+    sortedClubs.forEach(c => {
+        let opt = document.createElement('option');
+        opt.value = c;
+        opt.textContent = c;
+        clubSelect.appendChild(opt);
+    });
+
+    // Behåll vald klubb om den fanns i den nya säsongen också, annars hoppa till ALL
+    if (sortedClubs.includes(prevSelection)) clubSelect.value = prevSelection;
+}
+
+// Kör en initialisering direkt om sidan laddats
+if(typeof MATCH_DATA !== 'undefined') updateTsTimeValues();
+
+window.toggleGoalClockView = function() {
+    let isTable = document.getElementById('gc-view-toggle').checked;
+    let chartW = document.getElementById('gc-chart-wrapper');
+    let tableW = document.getElementById('gc-table-wrapper');
+    
+    if(isTable) {
+        chartW.classList.add('hidden');
+        tableW.classList.remove('hidden');
+    } else {
+        chartW.classList.remove('hidden');
+        tableW.classList.add('hidden');
+    }
+};
+
+// ==========================================
+// MÅLKLOCKAN v3.1 - DYNAMISK GRAF-MOTOR
+// ==========================================
+window.goalClockInstance = null;
+window.current_gc_interval = 15; // Standard är 15 minuter
+window.gc_filters_populated = false; // Hindrar oss från att ladda om rullistorna varje gång man klickar
+
+window.renderGoalClockChart = function() {
+    let loc = window.current_event_location || 'all';
+    
+    // Säkerhetskontroll att v3.1-datan finns!
+    if (typeof KRONOLOGI_DATA === 'undefined' || !KRONOLOGI_DATA[loc] || !KRONOLOGI_DATA[loc].goal_clock_raw) {
+        console.warn("Målklockan v3.1: Data saknas. Kontrollera att Python-skriptet körts!"); return;
+    }
+
+    let rawGoals = KRONOLOGI_DATA[loc].goal_clock_raw;
+    let interval = window.current_gc_interval;
+
+    // --- HÄMTA DEN DYNAMISKA EPOK-KARTAN FRÅN PYTHON ---
+    let epokMap = {};
+    if (KRONOLOGI_DATA[loc].epoch_map) {
+        epokMap = KRONOLOGI_DATA[loc].epoch_map;
+    }
+
+    // --- 0. KLONA OCH STÄDA RULLISTAN ---
+    let epochSelect = document.getElementById('gc-season-filter');
+    let sourceSelect = document.getElementById('analysis-season'); 
+    
+    if (epochSelect && sourceSelect && epochSelect.options.length <= 1) {
+        epochSelect.innerHTML = sourceSelect.innerHTML; // Kopiera in allt
+        
+        // Radera alla gamla "Välj" eller "Alla"-rubriker
+        Array.from(epochSelect.options).forEach(opt => {
+            if (opt.text.includes('Välj') || opt.text.includes('-- Alla') || opt.value === "") {
+                opt.remove();
+            }
+        });
+        
+        // Lägg in vår egen, rena "Alla"-knapp högst upp
+        epochSelect.insertAdjacentHTML('afterbegin', '<option value="all">Alla Säsonger & Epoker</option>');
+        epochSelect.value = 'all';
+    }
+
+    // --- FYLL RULLISTAN MED LAG ---
+    if (!window.gc_filters_populated && rawGoals.length > 0) {
+        let teams = new Set();
+        rawGoals.forEach(g => teams.add(g.l));
+        let teamSelect = document.getElementById('gc-team-filter');
+        
+        if (teamSelect) {
+            Array.from(teams).sort().forEach(t => teamSelect.add(new Option(t, t)));
+            window.gc_filters_populated = true;
+        }
+    }
+
+    // --- HÄMTA VALDA FILTER ---
+    let fTeam = document.getElementById('gc-team-filter') ? document.getElementById('gc-team-filter').value : 'all';
+    let fOrder = document.getElementById('gc-order-filter') ? document.getElementById('gc-order-filter').value : 'all';
+    
+    // Vi läser av den synliga texten i listan
+    let fEpochText = (epochSelect && epochSelect.selectedIndex >= 0) ? epochSelect.options[epochSelect.selectedIndex].text.trim() : 'all';
+    if (epochSelect && epochSelect.value === 'all') fEpochText = 'all';
+
+    // --- 1 & 2. LÄS DATAN DIREKT FRÅN HUVUDDATABASEN (För 100% precision) ---
+    let minCounts = new Array(90).fill(0);
+    let epochVal = epochSelect ? epochSelect.value : 'all';
+
+    MATCH_DATA.forEach(match => {
+        if (match.Annullerad) return;
+        
+        // A. SÄSONGSFILTRERING (Exakt samma 100%-iga logik som i Målskyttar-fliken)
+        if (epochVal !== 'all' && fEpochText !== 'Alla Säsonger & Epoker') {
+            let checkYear = String(match.År || match.Säsong || '').replace(/\\.0$/, '').trim();
+            let checkSas = String(match.Säs || '').trim();
+            let checkHybrid = checkYear ? checkYear + "/" + (parseInt(checkYear)+1).toString().slice(2) : ""; 
+            
+            // Hantera Epoker (t.ex. 1993-2007)
+            if (epokMap[fEpochText]) {
+                // Konvertera alla säsonger i epoken till textsträngar för 100% säker matchning
+                let validSeasons = epokMap[fEpochText].map(String);
+                
+                // Hämta matchens äkta ID (samma som vi fixade för strafftabellen!)
+                let currentSasId = String(match.Säsong || match.Säs || match.sas || '').replace('.0', '').trim();
+                
+                if (!validSeasons.includes(currentSasId)) return;
+            }
+            // Hantera Årtionden (t.ex. 2000-talet)
+            else if (fEpochText.includes('-talet')) {
+                let startYear = parseInt(fEpochText.substring(0, 4));
+                let matchYear = parseInt(checkYear.substring(0, 4));
+                if (matchYear < startYear || matchYear >= startYear + 10) return;
+            }
+            // Hantera vanlig enskild säsong (t.ex. "1924/25")
+            else {
+                if (checkYear !== epochVal && checkSas !== epochVal && checkHybrid !== epochVal) return;
+            }
+        }
+
+        // B. PLATS-FILTER (Hemma/Borta för hela matchen)
+        if (loc === 'home' && match.Hemmalag !== fTeam && fTeam !== 'all') return;
+        if (loc === 'away' && match.Bortalag !== fTeam && fTeam !== 'all') return;
+        
+        // Matchen måste involvera laget vi tittar på
+        if (fTeam !== 'all' && match.Hemmalag !== fTeam && match.Bortalag !== fTeam) return;
+
+        let goals = match.Målskyttar || match.goals || [];
+        let validGoalIndex = 1; // Håller koll på målets ordning i matchen
+        let totalMatchGoals = goals.length; // Totalt antal mål i matchen!
+
+        goals.forEach(g => {
+            let sNot = String(g.not || "").toLowerCase();
+            let sSkytt = String(g.skytt || g.skytt_visning || "").toLowerCase();
+            let isOwn = sNot.includes("sjm") || sNot.includes("självmål") || sSkytt.includes("sjm") || sSkytt.includes("självmål");
+            
+            // Vilket lag SKA ha målet? (Den som gynnas av ett självmål)
+            let scoringTeam = g.lag; 
+            if (isOwn) {
+                scoringTeam = (g.lag === match.Hemmalag) ? match.Bortalag : match.Hemmalag; 
+            }
+
+            // Filtrera på specifikt lag
+            if (fTeam !== 'all' && scoringTeam !== fTeam) {
+                validGoalIndex++; 
+                return;
+            }
+
+            // --- KONTROLLERA MÅLETS ORDNING ---
+            let currentOrder = validGoalIndex++;
+            
+            if (fOrder !== 'all') {
+                if (fOrder === 'last') {
+                    // Är detta INTE det absolut sista målet i matchen? Avbryt.
+                    if (currentOrder !== totalMatchGoals) return;
+                }
+                else if (fOrder === '7' && currentOrder < 7) {
+                    return; 
+                }
+                else if (fOrder !== '7' && currentOrder.toString() !== fOrder) {
+                    return;
+                }
+            }
+
+            // C. EXTRAHERA MINUTEN SÄKERT
+            let minStr = String(g.minut || g.m || "").split('+')[0].trim(); 
+            let minNum = NaN;
+
+            if (minStr.includes(':')) {
+                let parts = minStr.split(':');
+                let m_part = parseInt(parts[0], 10) || 0;
+                let s_part = parseInt(parts[1], 10) || 0;
+                minNum = m_part + 1;
+            } else {
+                minNum = parseInt(minStr.replace(/\\D/g, ''), 10);
+            }
+            
+            // Om minuten är känd, kasta in den i rätt fack i klockan!
+            if (!isNaN(minNum) && minNum >= 1 && minNum <= 90) {
+                minCounts[minNum - 1] += 1;
+            }
+        });
+    });
+
+    // --- 3. BYGG BINS BASERAT PÅ INTERVAL (1, 5, 15) ---
+    let labels = [];
+    let dataPoints = [];
+
+    if (interval === 1) {
+        for (let i = 0; i < 90; i++) {
+            labels.push((i+1).toString()); dataPoints.push(minCounts[i]);
+        }
+    } else {
+        for (let start = 0; start < 90; start += interval) {
+            let end = Math.min(start + interval - 1, 89);
+            let sum = 0;
+            for (let m = start; m <= end; m++) { sum += minCounts[m]; }
+            
+            let labelText = (end === 44 && interval > 1) ? `${start+1}-45+` : 
+                            (end === 89 && interval > 1) ? `${start+1}-90+` : 
+                            `${start+1}-${end+1}`;
+            labels.push(labelText); dataPoints.push(sum);
+        }
+    }
+
+    // --- UPPDATERA KNAPPARNAS CSS ---
+    ['1', '5', '15', '45'].forEach(val => {
+        let btn = document.getElementById(`btn-gc-${val}`);
+        if (btn) {
+            btn.className = (parseInt(val) === interval) 
+                ? "px-3 py-1 rounded bg-blue-100 text-blue-700 font-bold transition-colors shadow-sm" 
+                : "px-3 py-1 rounded text-slate-500 hover:text-slate-800 transition-colors font-semibold";
+        }
+    });
+
+    // ==========================================
+    // NYTT: RITA UT TABELLEN AV SAMMA DATA
+    // ==========================================
+    let tableHtml = '';
+    
+    // Summera alla mål i listan
+    let totalAll = dataPoints.reduce((a, b) => a + b, 0);
+
+    for (let i = 0; i < labels.length; i++) {
+        let val = dataPoints[i] || 0;
+        
+        // Räkna ut procenten
+        let perc = totalAll > 0 ? ((val / totalAll) * 100).toFixed(1) : 0;
+        let percSv = perc.toString().replace('.', ',');
+        
+        tableHtml += `
+        <tr class="hover:bg-slate-50 transition-colors">
+            <td class="px-4 py-2 text-center font-bold text-slate-600 border-r border-slate-100">${labels[i]}</td>
+            <td class="px-4 py-2 text-center font-bold text-blue-700 bg-blue-50/20">${val}</td>
+            <td class="px-4 py-2 text-center font-bold text-slate-500 bg-slate-50/20 border-l border-slate-100">${percSv}%</td>
+        </tr>`;
+    }
+
+    // Summeringsrad längst ner
+    tableHtml += `
+    <tr class="bg-slate-100 border-t-2 border-slate-300">
+        <td class="px-4 py-3 text-center font-black text-slate-800 border-r border-slate-200">TOTALT</td>
+        <td class="px-4 py-3 text-center font-black text-blue-900">${totalAll}</td>
+        <td class="px-4 py-3 text-center font-black text-slate-700 border-l border-slate-200">100%</td>
+    </tr>`;
+
+    let tBody = document.getElementById('gc-table-body');
+    if (tBody) tBody.innerHTML = tableHtml;
+    // ==========================================
+
+    // --- RITA GRAFEN ---
+    const ctx = document.getElementById('goalClockCanvas').getContext('2d');
+    if (window.goalClockInstance) { window.goalClockInstance.destroy(); }
+
+    window.goalClockInstance = new Chart(ctx, {
+        type: 'bar',
+        data: {
+            labels: labels,
+            datasets: [{
+                label: 'Mål', data: dataPoints, backgroundColor: '#3b82f6', borderRadius: 4, 
+                barPercentage: interval === 1 ? 0.9 : 0.7, categoryPercentage: 0.9
+            }]
+        },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            plugins: { 
+                legend: { display: false },
+                tooltip: { 
+                    callbacks: {
+                        label: function(context) { 
+                            // Hämta all data i grafen och summera totalen
+                            let dataset = context.chart.data.datasets[0].data;
+                            let total = dataset.reduce((a, b) => a + b, 0);
+                            
+                            // Det specifika värdet vi hovrar över
+                            let val = context.raw;
+                            
+                            // Räkna ut procenten med 1 decimal
+                            let perc = total > 0 ? ((val / total) * 100).toFixed(1) : 0;
+                            
+                            // Byt ut engelsk punkt mot svenskt decimalkomma
+                            let percSv = perc.toString().replace('.', ',');
+                            
+                            return `${val} st mål (${percSv}%)`; 
+                        }
+                    }
+                }
+            },
+            scales: { 
+                y: { beginAtZero: true, ticks: { precision: 0 } }, 
+                x: { grid: { display: false } } 
+            }
+        }
+    });
+}
+
+window.renderAgeTrendsChart = function() {
+    let loc = window.current_event_location || 'all';
+    
+    // Säkerhetskontroll att python-datan finns
+    if (!KRONOLOGI_DATA || !KRONOLOGI_DATA[loc] || !KRONOLOGI_DATA[loc].age_trends) return;
+    
+    let trendsData = KRONOLOGI_DATA[loc].age_trends;
+    let teamSelect = document.getElementById('at-team-filter');
+    
+    // 1. Fyll rullistan med lag automatiskt första gången
+    if (teamSelect && teamSelect.options.length <= 1) {
+        let teams = Object.keys(trendsData.teams).sort();
+        teams.forEach(t => teamSelect.add(new Option(t, t)));
+    }
+    
+    let fTeam = teamSelect ? teamSelect.value : 'all';
+    let fTime = document.getElementById('at-time-filter') ? document.getElementById('at-time-filter').value : 'season';
+    
+    // 2. Välj rätt data ur JSON (Hela Superettan vs Specifikt lag)
+    let source = (fTeam === 'all') ? trendsData.all : (trendsData.teams[fTeam] || null);
+    if (!source) {
+        // Om data saknas (t.ex. laget har för få mål med födelsedatum just nu)
+        document.getElementById('at-table-body').innerHTML = `<tr><td colspan="3" class="text-center p-6 text-slate-400">För lite åldersdata registrerad för detta val.</td></tr>`;
+        if (window.ageTrendsInstance) window.ageTrendsInstance.destroy();
+        return;
+    }
+    
+    // Hämta listorna
+    let dataObj = (fTime === 'season') ? source.seasons : source.decades;
+    let labels = dataObj.labels;
+    let avgData = dataObj.data;
+    let counts = dataObj.counts;
+    
+    // 3. BYGG TABELLEN
+    let tableHtml = '';
+    for (let i = 0; i < labels.length; i++) {
+        let avgSv = avgData[i].toFixed(2).replace('.', ','); // Svenskt komma
+        tableHtml += `
+        <tr class="hover:bg-slate-50 transition-colors">
+            <td class="px-4 py-2 text-center font-bold text-slate-600 border-r border-slate-100">${labels[i]}</td>
+            <td class="px-4 py-2 text-center font-black text-indigo-700 bg-indigo-50/20 text-lg">${avgSv} år</td>
+            <td class="px-4 py-2 text-center font-medium text-slate-500 bg-slate-50/20 border-l border-slate-100">${counts[i]} mål</td>
+        </tr>`;
+    }
+    document.getElementById('at-table-body').innerHTML = tableHtml;
+    
+    // 4. RITA LINJEDIAGRAMMET
+    const ctx = document.getElementById('ageTrendsCanvas').getContext('2d');
+    if (window.ageTrendsInstance) window.ageTrendsInstance.destroy(); // Rensa gamla grafen
+    
+    window.ageTrendsInstance = new Chart(ctx, {
+        type: 'line', // Mjuk Linjegraf!
+        data: {
+            labels: labels,
+            datasets: [{
+                label: 'Snittålder', 
+                data: avgData, 
+                borderColor: '#4f46e5', // indigo-600 (snygg mörkblå-lila ton)
+                backgroundColor: 'rgba(79, 70, 229, 0.1)', // Lätt ifylld undersida
+                borderWidth: 3,
+                pointBackgroundColor: '#ffffff',
+                pointBorderColor: '#4f46e5',
+                pointBorderWidth: 2,
+                pointRadius: 4,
+                pointHoverRadius: 7,
+                fill: true,
+                tension: 0.4 // Ger en modern, mjukt rundad kurva
+            }]
+        },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            plugins: { 
+                legend: { display: false }, // Göm den onödiga label-boxen
+                tooltip: {
+                    callbacks: {
+                        label: function(context) {
+                            let idx = context.dataIndex;
+                            let val = context.raw.toFixed(2).replace('.', ',');
+                            let cnt = counts[idx];
+                            // Visar tydligt hur många mål snittet baseras på i popupen!
+                            return ` ${val} år (Baserat på ${cnt} analyserade mål)`;
+                        }
+                    }
+                }
+            },
+            scales: { 
+                y: { 
+                    // Algoritm som zoomar in linjen snyggt så den inte ser helt platt ut
+                    suggestedMin: Math.floor(Math.min(...avgData)) - 1,
+                    suggestedMax: Math.ceil(Math.max(...avgData)) + 1
+                }, 
+                x: { grid: { display: false } } 
+            }
+        }
+    });
+};
+
+// Toggle-funktionen (Visar tabell eller diagram)
+window.toggleAgeTrendsView = function() {
+    let isTable = document.getElementById('at-view-toggle').checked;
+    let chartW = document.getElementById('at-chart-wrapper');
+    let tableW = document.getElementById('at-table-wrapper');
+    
+    if(isTable) { chartW.classList.add('hidden'); tableW.classList.remove('hidden'); }
+    else { chartW.classList.remove('hidden'); tableW.classList.add('hidden'); }
+};
+
+// =========================================================
+// FUNKTION FÖR ATT VÄXLA TIDS-LÄGE I DEMOGRAFI (MATCH VS FÖDD)
+// =========================================================
+window.switchDemografiTime = function(mode) {
+    window.current_demografi_mode = mode;
+    
+    // 1. UI-Uppdatering av knapparnas färg
+    let btnMatch = document.getElementById('btn-demografi-match');
+    let btnBirth = document.getElementById('btn-demografi-birth');
+    
+    if (mode === 'match') {
+        if(btnMatch) btnMatch.className = "px-2 py-1 text-sm font-bold bg-white text-slate-800 shadow rounded-md transition-all whitespace-nowrap";
+        if(btnBirth) btnBirth.className = "px-2 py-1 text-sm font-bold text-slate-500 hover:text-slate-700 transition-all whitespace-nowrap";
+    } else {
+        if(btnMatch) btnMatch.className = "px-2 py-1 text-sm font-bold text-slate-500 hover:text-slate-700 transition-all whitespace-nowrap";
+        if(btnBirth) btnBirth.className = "px-2 py-1 text-sm font-bold bg-white text-slate-800 shadow rounded-md transition-all whitespace-nowrap";
+    }
+
+    // 2. MAGIN: Dynamisk scanning av databasen för att bygga rullistan!
+    let decadeSelect = document.getElementById('event-decade-filter');
+    if (decadeSelect) {
+        let currentVal = decadeSelect.value; 
+        let optionsHTML = `<option value="all">📅 Alla decennier</option>`;
+        
+        // Sätt rimliga fallbacks ifall datan inte hunnit ladda
+        let minDecade = (mode === 'match') ? 2000 : 1970; 
+        let maxDecade = new Date().getFullYear();
+
+        if (typeof KRONOLOGI_DATA !== 'undefined' && KRONOLOGI_DATA.demografi && KRONOLOGI_DATA.demografi.alla_mal) {
+            let minYear = 9999;
+            let maxYear = 0;
+            
+            KRONOLOGI_DATA.demografi.alla_mal.forEach(m => {
+                let y = (mode === 'match') ? m.match_ar : m.f_ar;
+                if (y > 1850) { // Rimlighetskoll: filtrera bort nollor och feldata
+                    if (y < minYear) minYear = y;
+                    if (y > maxYear) maxYear = y;
+                }
+            });
+            
+            if (minYear !== 9999) {
+                // Avrunda ner till närmaste tiotal (ex: 1887 -> 1880, 1973 -> 1970)
+                minDecade = Math.floor(minYear / 10) * 10;
+                maxDecade = Math.floor(maxYear / 10) * 10;
+            }
+        }
+        
+        // Bygg valen utifrån det den hittade!
+        for (let y = minDecade; y <= maxDecade; y += 10) {
+            optionsHTML += `<option value="${y}">${y}-talet</option>`;
+        }
+        
+        decadeSelect.innerHTML = optionsHTML;
+        
+        // Försök behålla samma årtionde om det finns i den nya listan
+        if (decadeSelect.querySelector(`option[value="${currentVal}"]`)) {
+            decadeSelect.value = currentVal;
+        } else {
+            decadeSelect.value = "all";
+        }
+    }
+
+    // 3. Rita om tabellen direkt
+    if (window.renderEventRecords) window.renderEventRecords();
+};
     </script>
     <!-- MODAL: Personinformation (Målvakter & Domare) -->
     <div id="person-modal" class="fixed inset-0 bg-slate-900 bg-opacity-75 z-[9999] hidden flex items-center justify-center p-4 backdrop-blur-sm transition-opacity">
@@ -5137,9 +17670,308 @@ document.addEventListener('DOMContentLoaded', function() {
             </div>
         </div>
     </div>
+
+<!-- MODAL: LAGETS MATCHER EN SPECIFIK SÄSONG -->
+<div id="team-season-modal" class="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[90vh]">
+        <!-- Header -->
+        <div class="bg-slate-900 text-white p-4 flex justify-between items-center shrink-0">
+            <div>
+                <h2 id="team-season-title" class="text-xl md:text-2xl font-black text-white">Lag - Säsong</h2>
+                <div id="team-season-subtitle" class="text-sm font-medium text-slate-400 mt-1">Spelschema och resultat</div>
+            </div>
+            <button onclick="document.getElementById('team-season-modal').classList.add('hidden')" class="bg-slate-800 hover:bg-rose-600 text-white p-2 rounded-lg transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+        </div>
+        <!-- Innehåll -->
+        <div class="p-0 overflow-y-auto custom-scroll bg-slate-50 relative">
+            <div id="team-season-content" class="divide-y divide-slate-200">
+                <!-- Matcherna ritas ut här -->
+            </div>
+        </div>
+    </div>
+</div>
+    
+    <!-- ========================================== -->
+    <!-- MODAL: INFORMATION OM FÖRUTSÄGBARHET       -->
+    <!-- ========================================== -->
+    <div id="predictability-info-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[9999] flex items-center justify-center p-4">
+        <div class="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden animate-fade-in-up">
+            
+            <!-- HEADER -->
+            <div class="bg-slate-800 p-4 border-b border-slate-700 flex justify-between items-center">
+                <h3 class="text-lg font-black text-white flex items-center gap-2">
+                    <span class="text-blue-400">ℹ️</span> Analysmetoder & Perspektiv
+                </h3>
+                <button onclick="document.getElementById('predictability-info-modal').classList.add('hidden')" class="text-slate-400 hover:text-white transition-colors">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+            
+            <!-- INNEHÅLL (Scrollbart) -->
+            <div class="p-6 overflow-y-auto custom-scroll text-sm text-slate-700 space-y-6">
+                
+                <!-- Sektion: Mätvärden -->
+                <div>
+                    <h4 class="font-bold text-slate-800 mb-3 border-b border-slate-100 pb-2">De två mätvärdena</h4>
+                    <div class="space-y-4">
+                        <p><span class="font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">Positionsfel (MAE):</span> Visar hur många placeringar lagen i snitt ligger ifrån sin slutgiltiga placering. Ett lägre värde är mer förutsägbart. Ett värde på 1.5 betyder att lagen i snitt skiljer sig 1.5 placeringar från facit.</p>
+                        <p><span class="font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">Spearmans Korrelation:</span> Ett statistiskt värde mellan -1 och 1 som mäter hur väl ordningen i tabellen stämmer överens med sluttabellen. 1.0 betyder 100% identisk ordning. Allt över 0.8 anses vara ett mycket starkt samband.</p>
+                    </div>
+                </div>
+
+                <!-- Sektion: Perspektiv -->
+                <div>
+                    <h4 class="font-bold text-slate-800 mb-3 border-b border-slate-100 pb-2">Tidsperspektiv (Linjering)</h4>
+                    <ul class="list-disc pl-5 space-y-2 text-slate-600">
+                        <li><span class="font-bold text-slate-700">Nedräkning (-N):</span> Ställer olika säsonger sida vid sida utifrån antal omgångar kvar. (t.ex. status när det är exakt 5 omgångar kvar, oavsett om serien har 22 eller 30 omgångar).</li>
+                        <li><span class="font-bold text-slate-700">Säsongsproportion (%):</span> Jämför seriens status vid exakt 25%, 50% (halvtid) och 75% spelade matcher.</li>
+                    </ul>
+                </div>
+
+                <!-- ========================================== -->
+                <!-- DEEP DIVES (Expanderbara Fördjupningar)    -->
+                <!-- ========================================== -->
+                
+                <!-- Fördjupning 1: Delstrider (Topp/Botten) -->
+                <details class="group bg-slate-50 border border-slate-200 rounded-lg p-4 cursor-pointer marker:content-[''] mb-4 shadow-sm hover:border-blue-300 transition-colors">
+                    <summary class="font-bold text-blue-700 flex justify-between items-center outline-none">
+                        <span>🎓 Fördjupning: Så tolkas Delstrider (Topp 3 / Botten 3)</span>
+                        <span class="text-blue-500 group-open:rotate-180 transition-transform duration-300">▼</span>
+                    </summary>
+                    <div class="mt-4 pt-4 border-t border-blue-100 text-slate-600 space-y-3 cursor-text">
+                        <p>När du väljer att enbart analysera <span class="font-semibold text-slate-800">Topp 3</span> (eller Botten 3), tittar systemet på de tre lag som <i>faktiskt vann medaljerna</i> när säsongen var slut.</p>
+                        <p>Dessa tre lag får sin ranking omskalerad till 1, 2 och 3 internt. Spearmans korrelation mäter då <b>endast deras inbördes ordning</b> mot varandra, inte var de befinner sig i den stora tabellen.</p>
+                        
+                        <div class="bg-white p-3 rounded border border-slate-200 shadow-sm mt-2">
+                            <ul class="space-y-2">
+                                <li>🟢 <b>Värde 1.00:</b> De tre blivande topplagen ligger just nu i <i>exakt samma inbördes ordning</i> som de gör vid säsongens slut (t.ex. Guldlaget ligger bäst till av de tre). De måste alltså inte ligga på plats 1, 2 och 3 i ligan, bara deras hierarki är intakt.</li>
+                                <li>🔴 <b>Värde -1.00:</b> Deras inbördes ordning är <i>exakt omvänd</i>. Det blivande Bronslaget ligger bäst till av de tre lagen, och Guldlaget ligger sämst till.</li>
+                            </ul>
+                        </div>
+                        <p class="text-xs text-slate-500 bg-emerald-50/50 p-2 rounded mt-2 border border-emerald-100">
+                         💡 <b>Analystips:</b> Titta på båda mätvärdena! MAE (Positionsfelet) berättar <i class="text-slate-700">hur långt ifrån toppen lagen var</i>, och Spearman berättar <i class="text-slate-700">om de hade rätt inbördes hierarki</i>.<br>
+                            <br>Om MAE för Topp 3 är väldigt nära 0.00, betyder det att den tre blivande topptrion faktiskt låg på plats 1, 2 och 3.<br>
+                            Om MAE t.ex. är 4.00, betyder det att den tre blivande topptrion i snitt låg 4 placeringar fel (vilket innebär att de absolut inte låg i toppen ännu, utan kanske harvade nere runt plats 5–7).<br>
+                        </p>
+                    </div>
+                </details>
+
+                <!-- Fördjupning 2: Spearmans Lathund -->
+                <details class="group bg-slate-50 border border-slate-200 rounded-lg p-4 cursor-pointer marker:content-[''] shadow-sm hover:border-emerald-300 transition-colors">
+                    <summary class="font-bold text-emerald-700 flex justify-between items-center outline-none">
+                        <span>📊 Fördjupning: Lathund för Spearmans Korrelation</span>
+                        <span class="text-emerald-500 group-open:rotate-180 transition-transform duration-300">▼</span>
+                    </summary>
+                    <div class="mt-4 pt-4 border-t border-emerald-100 text-slate-600 space-y-3 cursor-text">
+                        <p>När du mäter "Hela tabellen" analyserar du hela ligans struktur. Här är en guide till vad värdet på y-axeln faktiskt betyder ute på planen:</p>
+                        
+                        <div class="bg-white p-3 rounded border border-slate-200 shadow-sm mt-2">
+                            <ul class="space-y-3 text-sm">
+                                <li>🟢 <b>+0.80 till +1.00 (Tabellen har satt sig):</b> Mycket starkt samband. Topplagen är topplag och bottenlagen har halkat efter. Ordningen är i stort sett spikad.</li>
+                                <li>🟡 <b>+0.40 till +0.70 (Trender syns):</b> Tabellen börjar ta form, men det finns mycket utrymme för lag att byta plats i mittenskiktet.</li>
+                                <li>⚪ <b>Nära noll (-0.20 till +0.20) (Vilda Västern):</b> Här råder matematiskt kaos! Den aktuella tabellen ger dig <i>exakt noll information</i> om hur säsongen slutar. Du kunde lika gärna lottat placeringarna.</li>
+                                <li>🔴 <b>Under -0.30 (Bizarro World):</b> Serien är uppochnervänd jämfört med facit. Sällsynt, men sker ofta i omgång 1 om en storfavorit förlorar mot en nedflyttningskandidat.</li>
+                            </ul>
+                        </div>
+                        
+                        <p class="text-xs text-slate-500 bg-emerald-50/50 p-2 rounded mt-2 border border-emerald-100">
+                            💡 <b>Analystips:</b> I utvecklingsgrafen ser du ofta Spearman starta nära noll och klättra under året. Ögonblicket då linjen "planar ut" på en hög nivå är ögonblicket då årets säsong matematiskt utkristalliserade sig.
+                        </p>
+                    </div>
+                </details>
+
+            </div>
+            
+            <!-- FOOTER -->
+            <div class="bg-slate-50 p-4 border-t border-slate-200 flex justify-end">
+                <button onclick="document.getElementById('predictability-info-modal').classList.add('hidden')" class="px-6 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded shadow-sm transition-colors">
+                    Stäng
+                </button>
+            </div>
+            
+        </div>
+    </div>
+
+    <!-- ========================================== -->
+<!-- MODAL FÖR MÅLSKYTTAR -->
+<!-- ========================================== -->
+<div id="scorer-modal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[9999] hidden flex justify-center items-center p-4 transition-opacity">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <!-- Header -->
+        <div class="bg-slate-900 text-white px-6 py-5 relative">
+            <button onclick="closeScorerModal()" class="absolute top-4 right-4 text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-md p-1.5 transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+            <h2 id="scorer-modal-name" class="text-2xl font-black tracking-tight mb-1">Spelarnamn</h2>
+            <p id="scorer-modal-clubs" class="text-blue-300 font-medium text-sm">Klubbar</p>
+            <!-- Uppdaterad: Större text och borttagen border -->
+            <p id="scorer-modal-age-text" class="text-slate-300 text-sm mt-2">Född: - | Ålder: -</p>
+        </div>
+        
+        <!-- Body -->
+        <div class="p-6 overflow-y-auto bg-slate-50 flex-1">
+            <div class="mb-6 bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
+                <p id="scorer-modal-stats-text" class="text-slate-800 text-base mb-3 leading-relaxed"></p>
+                <div id="scorer-modal-tabellrad" class="bg-slate-50 rounded border border-slate-200 mt-2"></div>
+            </div>
+
+            <div class="space-y-4 bg-white p-5 rounded-lg border border-slate-200 shadow-sm">
+                <!-- Uppdaterad: Större text för matchfakta -->
+                <p id="scorer-modal-first-text" class="text-base text-slate-800 leading-relaxed"></p>
+                <div class="h-px bg-slate-100"></div>
+                <p id="scorer-modal-latest-text" class="text-base text-slate-800 leading-relaxed"></p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ⚽ MODAL: MÅLSKYTT – SÄSONG FÖR SÄSONG -->
+<div id="scorer-season-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+        <!-- Övre del: Namn, Skyttekung-badge & Åldersdata -->
+        <div class="px-6 py-4 bg-slate-900 text-white flex items-start justify-between gap-4">
+            <div>
+                <h3 id="ssm-modal-name" class="text-2xl font-extrabold tracking-tight leading-snug"></h3>
+                <p id="ssm-modal-age-text" class="text-xs text-slate-300 mt-1"></p>
+            </div>
+            <button onclick="closeScorerSeasonModal()" class="text-slate-300 hover:text-white text-2xl font-bold leading-none">&times;</button>
+        </div>
+        <!-- Nedre del: Säsongstabell -->
+        <div id="ssm-modal-body" class="p-4 sm:p-6 overflow-y-auto bg-slate-50"></div>
+    </div>
+</div>
+
+<!-- MODAL: Skytteligan Matchdetaljer -->
+<div id="ts-match-modal" class="fixed inset-0 z-[9999] hidden flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 transition-opacity">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+        
+        <!-- Header -->
+        <div class="bg-indigo-900 p-5 flex justify-between items-start text-white">
+            <div>
+                <h3 id="ts-modal-player" class="text-2xl font-black tracking-tight">Spelarnamn</h3>
+                <div class="flex items-center gap-3 mt-1">
+                    <span id="ts-modal-time" class="bg-indigo-800 px-2 py-1 rounded text-xs font-bold uppercase tracking-wider text-indigo-200">Säsong</span>
+                    <span id="ts-modal-club" class="text-indigo-200 text-sm font-medium">Klubb</span>
+                </div>
+            </div>
+            <button onclick="document.getElementById('ts-match-modal').classList.add('hidden')" class="text-indigo-300 hover:text-white transition-colors p-1">
+                <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+        </div>
+        
+        <!-- Body / Tabell -->
+        <div class="p-0 overflow-y-auto flex-1 bg-slate-50">
+            <table class="w-full text-sm text-left">
+                <thead class="text-xs text-slate-500 uppercase bg-slate-200 sticky top-0 shadow-sm">
+                    <tr>
+                        <th class="px-5 py-3 font-bold">Datum</th>
+                        <th class="px-5 py-3 font-bold">Match</th>
+                        <th class="px-5 py-3 font-bold text-center">Resultat</th>
+                        <th class="px-5 py-3 font-bold text-center">Spelarens Mål</th>
+                    </tr>
+                </thead>
+                <tbody id="ts-modal-body" class="divide-y divide-slate-200 bg-white">
+                    <!-- Rader injiceras av JS -->
+                </tbody>
+            </table>
+        </div>
+        
+    </div>
+</div>
+
+<!-- ========================================== -->
+<!-- MODAL: MOTSTÅNDARSKRÄCK (Mål per klubb) -->
+<!-- ========================================== -->
+<div id="opponent-terror-modal" class="hidden fixed inset-0 z-[99999] flex items-center justify-center p-4">
+    <!-- Mörk, oskarp bakgrund -->
+    <div class="absolute inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity" onclick="closeOpponentTerrorModal()"></div>
+    
+    <!-- Själva rutan -->
+    <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[85vh] transform transition-all border border-slate-200">
+        
+        <!-- Header (Klistrad i toppen) -->
+        <div class="bg-gradient-to-r from-rose-800 to-rose-900 p-5 shrink-0 flex justify-between items-start shadow-md relative z-10">
+            <div>
+                <h2 id="terror-modal-name" class="text-2xl font-black text-white tracking-wide">Spelarnamn</h2>
+                <div class="text-rose-200 text-sm font-semibold mt-1 uppercase tracking-wider flex items-center gap-2">
+                    <span>⚔️ Motståndarskräcken</span>
+                </div>
+            </div>
+            <!-- Kryss (Stäng) -->
+            <button onclick="closeOpponentTerrorModal()" class="text-white hover:bg-white/20 hover:scale-110 rounded-full p-2 transition-all shadow-sm">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"></path>
+                </svg>
+            </button>
+        </div>
+
+        <!-- Innehåll / Scrollbar lista -->
+        <div class="p-0 overflow-y-auto bg-slate-50 relative flex-1">
+            <div class="sticky top-0 bg-slate-100/95 backdrop-blur border-b border-slate-200 px-5 py-3 shadow-sm z-10 flex justify-between items-center">
+                <span class="text-xs font-bold text-slate-500 uppercase tracking-widest w-1/2" id="terror-modal-summary">X DRABBADE KLUBBAR</span>
+                <span class="text-xs font-bold text-slate-500 uppercase tracking-widest text-center w-1/4">Period</span>
+                <span class="text-xs font-bold text-slate-500 uppercase tracking-widest text-right w-1/4">Antal Mål</span>
+            </div>
+            
+            <table class="w-full text-left border-collapse">
+                <tbody id="terror-modal-list" class="divide-y divide-slate-100 bg-white text-sm">
+                    <!-- Javascriptet fyller på med rader här: 
+                    Ex: <tr><td class="px-5 py-3 font-bold text-slate-800">Hammarby</td><td class="px-5 py-3 text-right font-black text-rose-700">5</td></tr>
+                    -->
+                </tbody>
+            </table>
+        </div>
+        
+        <!-- Footer -->
+        <div class="bg-slate-100 p-4 shrink-0 border-t border-slate-200 text-center">
+            <button onclick="closeOpponentTerrorModal()" class="w-full bg-white hover:bg-rose-50 text-rose-800 font-bold py-2.5 px-4 border border-rose-200 rounded-lg shadow-sm hover:shadow transition-all uppercase tracking-wider text-sm">
+                Stäng fönster
+            </button>
+        </div>
+    </div>
+</div>
+    
+<!-- MODAL: Match- & Svit-inspektör -->
+<div id="inspector-modal" class="fixed inset-0 bg-slate-900 bg-opacity-75 z-[10000] hidden flex items-center justify-center p-4 backdrop-blur-sm transition-opacity">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden relative border border-slate-200">
+        
+        <!-- Header (Svart) -->
+        <div class="bg-slate-900 text-white px-6 py-5 relative flex-shrink-0">
+            <div class="flex justify-between items-start">
+                <div>
+                    <h3 id="inspector-title" class="text-2xl font-bold tracking-tight mb-1">Titel</h3>
+                    <div id="inspector-subtitle" class="text-sm font-semibold text-slate-300">Undertitel</div>
+                </div>
+                <button onclick="closeInspectorModal()" class="text-slate-400 hover:text-white transition-colors p-1 bg-slate-800 hover:bg-slate-700 rounded-lg">
+                    <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Body (Fylls dynamiskt) -->
+        <div class="p-6 overflow-y-auto bg-white flex-grow text-slate-900" id="inspector-content">
+            <!-- Innehåll genereras av JavaScript -->
+        </div>
+    </div>
+</div>
+
 </body>
 </html>
 """
+# =========================================================
+# 🧬 KÖR DEMOGRAFIMOTORN FÖR SUPERETTAN!
+# =========================================================
+print("⏳ Bygger Demografi-motorn för Superettan...")
+demografi_data = build_demografi_data(enriched_match_list, scorer_info_data)
+kronologi_export["demografi"] = demografi_data
+# =========================================================
+
+# Skapa json-strängen
+json_kronologi_data = json.dumps(kronologi_export, ensure_ascii=False)
+
+# =========================================================
 
 final_html = html_template.replace("%%MATCH_DATA_JSON%%", json_match_data) \
     .replace("%%TEAMS_JSON%%", json_teams_data) \
@@ -5151,7 +17983,9 @@ final_html = html_template.replace("%%MATCH_DATA_JSON%%", json_match_data) \
     .replace("%%GK_INFO_JSON%%", json_gk_info) \
     .replace("%%REF_INFO_JSON%%", json_ref_info) \
     .replace("%%TOP_SCORERS_JSON%%", json_top_scorers) \
-    .replace("%%FIRST_SCORERS_JSON%%", json_first_scorers)
+    .replace("%%FIRST_SCORERS_JSON%%", json_first_scorers) \
+    .replace("%%SCORER_INFO_JSON%%", json_scorer_info) \
+    .replace("%%KRONOLOGI_DATA_JSON%%", json_kronologi_data) # <-- NYTT: Kedja fast kronologin!
 
 output_file = os.path.join(main_folder, "Matchanalys_Superettan_Dashboard.html")
 with open(output_file, "w", encoding="utf-8") as f:

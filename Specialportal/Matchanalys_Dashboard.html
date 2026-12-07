@@ -6608,10 +6608,12 @@ function updateAnalysisInputLabels() {
             }
         }
         // ==========================================
-        // NY FUNKTION: FREKVENS AV MATCHRESULTAT (Med HMF/HMA & Totala Mål!)
+        // NY FUNKTION: FREKVENS AV MATCHRESULTAT (Med HMF/HMA & Totala Mål! - nu med Lagfilter och Hemma/Borta,)
         // ==========================================
         if (typeof window.res_epoch === 'undefined') window.res_epoch = 'ALL';
         if (typeof window.res_mode === 'undefined') window.res_mode = 'full';
+        if (typeof window.res_team === 'undefined') window.res_team = 'ALL';
+        if (typeof window.res_venue === 'undefined') window.res_venue = 'all';
 
         function renderResultatAnalys() {
             let headEl = document.getElementById('results-head');
@@ -6623,16 +6625,22 @@ function updateAnalysisInputLabels() {
                 return;
             }
 
-            // 1. DYNAMISK EPOK-BYGGARE (Årtionden)
+            // 1. DYNAMISK EPOK- & LAG-BYGGARE
             let autoDecades = {};
+            let teamSet = new Set();
+
             MATCH_DATA.forEach(bm => {
+                if (!bm || bm.Annullerad) return;
+
                 let yr = parseInt(bm.År);
                 if (!isNaN(yr)) {
                     let dec = Math.floor(yr / 10) * 10 + "-talet";
                     if (!autoDecades[dec]) autoDecades[dec] = [];
-                    // Sparar årtalet i årtiondet
                     if (!autoDecades[dec].includes(String(yr))) autoDecades[dec].push(String(yr));
                 }
+
+                if (bm.Hemmalag) teamSet.add(String(bm.Hemmalag).trim());
+                if (bm.Bortalag) teamSet.add(String(bm.Bortalag).trim());
             });
 
             let epochOptions = `<option value="ALL">Totalt (Alla säsonger)</option>`;
@@ -6655,14 +6663,46 @@ function updateAnalysisInputLabels() {
                 epochOptions += `</optgroup>`;
             }
 
+            let sortedTeams = Array.from(teamSet).sort((a, b) => a.localeCompare(b, 'sv'));
+            let teamOptions = `<option value="ALL">Välj lag (Alla lag)</option>`;
+            sortedTeams.forEach(t => {
+                let safeVal = t.replace(/"/g, '&quot;');
+                let sel = window.res_team === t ? 'selected' : '';
+                teamOptions += `<option value="${safeVal}" ${sel}>${t}</option>`;
+            });
+
+            let isTeamMode = window.res_team !== 'ALL';
+            let venueSuffix = isTeamMode
+                ? (window.res_venue === 'home' ? ' (Hemma)' : (window.res_venue === 'away' ? ' (Borta)' : ''))
+                : '';
+            let headerTitle = isTeamMode
+                ? `Frekvens av matchresultat – ${window.res_team}${venueSuffix}`
+                : `Frekvens av matchresultat`;
+            let resColLabel = isTeamMode ? `Resultat (Lag–Motst.)` : `Resultat`;
+
+            // Hemma/Borta-växlare (visas bara när ett lag är valt)
+            let venueToggleHtml = isTeamMode ? `
+                <div class="flex items-center gap-1 text-xs font-semibold bg-slate-700 p-1 rounded border border-slate-600">
+                    <button type="button" onclick="window.res_venue = 'all'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'all' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Totalt</button>
+                    <button type="button" onclick="window.res_venue = 'home'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'home' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Hemma</button>
+                    <button type="button" onclick="window.res_venue = 'away'; renderResultatAnalys()" class="px-2 py-0.5 rounded transition-colors cursor-pointer ${window.res_venue === 'away' ? 'bg-amber-600 text-white shadow-sm' : 'text-slate-300 hover:text-white'}">Borta</button>
+                </div>
+            ` : '';
+
             // 2. RITA SIDHUVUD
             headEl.innerHTML = `
                 <tr>
                     <th colspan="4" class="px-4 py-3 bg-slate-800 border-b border-slate-700 text-white rounded-tl-lg rounded-tr-lg">
                         <div class="flex flex-col lg:flex-row items-start lg:items-center gap-4 justify-between">
-                            <span class="font-bold text-slate-200">Frekvens av matchresultat</span>
+                            <span class="font-bold text-slate-200">${headerTitle}</span>
                             
                             <div class="flex flex-wrap gap-3 items-center">
+                                <select onchange="window.res_team = this.value; renderResultatAnalys()" class="bg-slate-700 text-white text-xs font-bold p-1.5 rounded border border-slate-600 focus:ring-blue-500 focus:border-blue-500 cursor-pointer outline-none max-w-[210px]">
+                                    ${teamOptions}
+                                </select>
+
+                                ${venueToggleHtml}
+
                                 <select onchange="window.res_epoch = this.value; renderResultatAnalys()" class="bg-slate-700 text-white text-xs font-bold p-1.5 rounded border border-slate-600 focus:ring-blue-500 focus:border-blue-500 cursor-pointer outline-none">
                                     ${epochOptions}
                                 </select>
@@ -6686,7 +6726,7 @@ function updateAnalysisInputLabels() {
                     </th>
                 </tr>
                 <tr>
-                    <th class="px-4 py-3 border-b border-slate-200 bg-slate-100 w-24">Resultat</th>
+                    <th class="px-4 py-3 border-b border-slate-200 bg-slate-100 whitespace-nowrap ${isTeamMode ? 'w-40' : 'w-24'}">${resColLabel}</th>
                     <th class="px-4 py-3 text-center border-l border-b border-slate-200 bg-slate-100">Antal Matcher</th>
                     <th class="px-4 py-3 text-center border-l border-b border-slate-200 bg-slate-100">Andel (%)</th>
                     <th class="px-4 py-3 border-l border-b border-slate-200 bg-slate-50 text-slate-600">Historik (Första - Senaste)</th>
@@ -6698,14 +6738,30 @@ function updateAnalysisInputLabels() {
             let totalGoalsMap = {};
             let cleanSheets = 0;
             let doubleDigits = 0;
-            let absoluteTotalGoals = 0; // NY VARIABEL FÖR ALLA MÅL
+            let absoluteTotalGoals = 0;
+            let teamScoredTotal = 0;
+            let teamConcededTotal = 0;
 
             // 3. LOOPA OCH SAMLA DATA
             MATCH_DATA.forEach(bm => {
                 if (!bm) return;
 
-                // --- NY DÖRRVAKT: Mjuk radering ---
+                // --- DÖRRVAKT: Mjuk radering ---
                 if (bm.Annullerad) return;
+
+                // --- LAG- & HEMMA/BORTA-FILTER ---
+                let hTeam = bm.Hemmalag ? String(bm.Hemmalag).trim() : "";
+                let bTeam = bm.Bortalag ? String(bm.Bortalag).trim() : "";
+                let isHome = false;
+
+                if (isTeamMode) {
+                    if (hTeam === window.res_team) isHome = true;
+                    else if (bTeam === window.res_team) isHome = false;
+                    else return;
+
+                    if (window.res_venue === 'home' && !isHome) return;
+                    if (window.res_venue === 'away' && isHome) return;
+                }
 
                 let checkYear = String(bm.År || '').trim();
                 let checkSas = String(bm.Säs || '').trim();
@@ -6738,19 +6794,31 @@ function updateAnalysisInputLabels() {
                 if (isNaN(finalH) || isNaN(finalB)) return;
 
                 let sumGoals = finalH + finalB;
-                absoluteTotalGoals += sumGoals; // LÄGGER TILL I TOTALEN
+                absoluteTotalGoals += sumGoals;
 
                 if (!totalGoalsMap[sumGoals]) totalGoalsMap[sumGoals] = 0;
                 totalGoalsMap[sumGoals]++;
 
-                if (finalH === 0) cleanSheets++;
-                if (finalB === 0) cleanSheets++;
-                if (finalH >= 10) doubleDigits++;
-                if (finalB >= 10) doubleDigits++;
+                let resKey;
+                if (isTeamMode) {
+                    let teamGoals = isHome ? finalH : finalB;
+                    let oppGoals = isHome ? finalB : finalH;
+                    teamScoredTotal += teamGoals;
+                    teamConcededTotal += oppGoals;
 
-                let high = Math.max(finalH, finalB);
-                let low = Math.min(finalH, finalB);
-                let resKey = `${high}-${low}`;
+                    if (oppGoals === 0) cleanSheets++;
+                    if (teamGoals >= 10) doubleDigits++;
+                    resKey = `${teamGoals}-${oppGoals}`;
+                } else {
+                    if (finalH === 0) cleanSheets++;
+                    if (finalB === 0) cleanSheets++;
+                    if (finalH >= 10) doubleDigits++;
+                    if (finalB >= 10) doubleDigits++;
+
+                    let high = Math.max(finalH, finalB);
+                    let low = Math.min(finalH, finalB);
+                    resKey = `${high}-${low}`;
+                }
                 
                 if (!resultsMap[resKey]) resultsMap[resKey] = { key: resKey, count: 0, seasons: [] };
                 
@@ -6772,10 +6840,28 @@ function updateAnalysisInputLabels() {
 
                 let barColor = window.res_mode === 'half1' ? 'bg-amber-500' : (window.res_mode === 'half2' ? 'bg-emerald-500' : 'bg-indigo-500');
                 let textColor = window.res_mode === 'half1' ? 'text-amber-700' : (window.res_mode === 'half2' ? 'text-emerald-700' : 'text-indigo-700');
+                let outcomeBadge = '';
+
+                if (isTeamMode) {
+                    let parts = r.key.split('-').map(Number);
+                    if (parts[0] > parts[1]) {
+                        textColor = 'text-emerald-700';
+                        barColor = 'bg-emerald-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 align-middle">V</span>`;
+                    } else if (parts[0] < parts[1]) {
+                        textColor = 'text-rose-700';
+                        barColor = 'bg-rose-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 align-middle">F</span>`;
+                    } else {
+                        textColor = 'text-amber-700';
+                        barColor = 'bg-amber-500';
+                        outcomeBadge = `<span class="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 align-middle">O</span>`;
+                    }
+                }
 
                 return `
                 <tr class="hover:bg-slate-50 border-b border-slate-50">
-                    <td class="px-4 py-3 font-black ${textColor} text-lg">${r.key}</td>
+                    <td class="px-4 py-3 font-black ${textColor} text-lg whitespace-nowrap">${r.key}${outcomeBadge}</td>
                     <td class="px-4 py-3 text-center border-l border-slate-100 font-bold text-slate-800">${r.count}</td>
                     <td class="px-4 py-3 text-center border-l border-slate-100 font-bold text-slate-500">
                         <div class="flex items-center justify-between gap-2"><span>${pct}%</span><div class="w-20 h-2 bg-slate-200 rounded overflow-hidden flex-shrink-0"><div class="h-full ${barColor}" style="width: ${pct}%"></div></div></div>
@@ -6796,6 +6882,15 @@ function updateAnalysisInputLabels() {
 
             let extColor = window.res_mode === 'half1' ? 'amber' : (window.res_mode === 'half2' ? 'emerald' : 'indigo');
             let avgGoals = totalMatches > 0 ? (absoluteTotalGoals / totalMatches).toFixed(2) : "0.00";
+            let teamGoalDiffSub = isTeamMode 
+                ? `<div class="text-xs text-sky-700 mt-0.5">Lagets mål${venueSuffix.toLowerCase()}: <span class="font-bold">${teamScoredTotal}–${teamConcededTotal}</span></div>` 
+                : '';
+            let cleanSheetSub = isTeamMode 
+                ? `<div class="text-xs text-${extColor}-600 mt-1">Hållna av ${window.res_team}${venueSuffix}</div>` 
+                : '';
+            let doubleDigitSub = isTeamMode 
+                ? `<div class="text-xs text-red-500 mt-1">Gjorda av ${window.res_team}${venueSuffix}</div>` 
+                : '';
             
             let statsGrid = `
             <div class="p-6 bg-slate-50 border-t border-slate-200">
@@ -6811,18 +6906,30 @@ function updateAnalysisInputLabels() {
                         </div>
                     </div>
                     <div class="flex flex-col gap-4">
-                        <!-- NY BOX FÖR TOTALA MÅL OCH SNITT -->
                         <div class="bg-sky-50 rounded-lg border border-sky-100 p-4 shadow-sm flex items-center justify-between">
-                            <div><div class="text-sky-500 text-xs font-bold uppercase tracking-wider">Målproduktion</div><div class="text-sky-900 font-black text-lg">Totalt antal mål</div><div class="text-xs text-sky-600 mt-1">Snitt per vald period: <span class="font-bold">${avgGoals} mål</span></div></div>
+                            <div>
+                                <div class="text-sky-500 text-xs font-bold uppercase tracking-wider">Målproduktion</div>
+                                <div class="text-sky-900 font-black text-lg">Totalt antal mål</div>
+                                <div class="text-xs text-sky-600 mt-1">Snitt per vald period: <span class="font-bold">${avgGoals} mål</span></div>
+                                ${teamGoalDiffSub}
+                            </div>
                             <div class="text-3xl font-black text-sky-600">${absoluteTotalGoals} <span class="text-sm font-normal text-sky-500">st</span></div>
                         </div>
 
                         <div class="bg-${extColor}-50 rounded-lg border border-${extColor}-100 p-4 shadow-sm flex items-center justify-between">
-                            <div><div class="text-${extColor}-400 text-xs font-bold uppercase tracking-wider">Defensiv styrka</div><div class="text-${extColor}-900 font-black text-lg">Hållna nollor</div></div>
+                            <div>
+                                <div class="text-${extColor}-400 text-xs font-bold uppercase tracking-wider">Defensiv styrka</div>
+                                <div class="text-${extColor}-900 font-black text-lg">Hållna nollor</div>
+                                ${cleanSheetSub}
+                            </div>
                             <div class="text-3xl font-black text-${extColor}-600">${cleanSheets} <span class="text-sm font-normal text-${extColor}-400">ggr</span></div>
                         </div>
                         <div class="bg-red-50 rounded-lg border border-red-100 p-4 shadow-sm flex items-center justify-between">
-                            <div><div class="text-red-500 text-xs font-bold uppercase tracking-wider">Offensiv kross</div><div class="text-red-900 font-black text-lg">Tvåsiffrigt antal mål</div></div>
+                            <div>
+                                <div class="text-red-500 text-xs font-bold uppercase tracking-wider">Offensiv kross</div>
+                                <div class="text-red-900 font-black text-lg">Tvåsiffrigt antal mål</div>
+                                ${doubleDigitSub}
+                            </div>
                             <div class="text-3xl font-black text-red-600">${doubleDigits} <span class="text-sm font-normal text-red-500">ggr</span></div>
                         </div>
                     </div>
