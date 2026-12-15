@@ -28,7 +28,7 @@
             position: absolute;
             bottom: 0; left: 0; right: 0;
             height: 6px;
-            background: linear-gradient(90deg, #009E73, #E69F00, #6f42c1);
+            background: linear-gradient(90deg, #0284c7, #009E73, #c84b31, #6f42c1, #e67e22);
         }
 
         .top-nav {
@@ -37,7 +37,7 @@
             right: 30px;
         }
         .top-nav a {
-            color: rgba(255, 255, 255, 0.7);
+            color: rgba(255, 255, 255, 0.75);
             text-decoration: none;
             font-size: 0.9rem;
             transition: color 0.2s ease;
@@ -45,6 +45,16 @@
         .top-nav a:hover {
             color: white;
             text-decoration: underline;
+        }
+
+        @media (max-width: 576px) {
+            .portal-header {
+                padding-top: 52px;
+            }
+            .top-nav {
+                right: 16px;
+                top: 12px;
+            }
         }
 
         .hero-logga {
@@ -59,7 +69,6 @@
             box-shadow: 0 8px 24px rgba(0,0,0,0.06);
             overflow: hidden;
             background: white;
-            margin-bottom: 10px;
         }
         
         .card:hover {
@@ -68,23 +77,40 @@
         }
         
         /* Färgprofiler för korten */
-        .card-primary { border-top: 6px solid #005596; }
-        .card-primary .card-title { color: #005596; font-weight: 700; }
+        .card-pop { border-top: 6px solid #0284c7; }      /* Klarblå för Befolkningsbarometern */
+        .card-pop .card-title { color: #0284c7; font-weight: 700; }
 
-        .card-success { border-top: 6px solid #009E73; }
+        .card-success { border-top: 6px solid #009E73; }  /* Grön för Månadsbarometern */
         .card-success .card-title { color: #009E73; font-weight: 700; }
 
-        .card-info { border-top: 6px solid #6f42c1; } /* Lila för Basstatistik */
+        .card-growth { border-top: 6px solid #c84b31; }   /* Varm tegel/korall för Tillväxt- & Balansbarometern */
+        .card-growth .card-title { color: #b83b22; font-weight: 700; }
+
+        .card-primary { border-top: 6px solid #005596; }  /* Linköpingsblå för Kvartalsuppföljning */
+        .card-primary .card-title { color: #005596; font-weight: 700; }
+
+        .card-info { border-top: 6px solid #6f42c1; }     /* Lila för Basstatistik */
         .card-info .card-title { color: #6f42c1; font-weight: 700; }
 
-        .card-calc { border-top: 6px solid #e67e22; } /* Orange för Beräkningar */
+        .card-calc { border-top: 6px solid #e67e22; }     /* Orange för Beräkningar */
         .card-calc .card-title { color: #d35400; font-weight: 700; }
 
         /* Knappar */
-        .btn-primary { background-color: #005596; border: none; padding: 12px; font-weight: bold; border-radius: 8px; }
+        .btn-pop { background-color: #0284c7; border: none; color: white; padding: 12px; font-weight: bold; border-radius: 8px; }
+        .btn-pop:hover { background-color: #0369a1; color: white; }
+
         .btn-success { background-color: #009E73; border: none; padding: 12px; font-weight: bold; border-radius: 8px; }
+        .btn-success:hover { background-color: #007f5c; }
+
+        .btn-growth { background-color: #c84b31; border: none; color: white; padding: 12px; font-weight: bold; border-radius: 8px; }
+        .btn-growth:hover { background-color: #a83820; color: white; }
+
+        .btn-primary { background-color: #005596; border: none; padding: 12px; font-weight: bold; border-radius: 8px; }
+        .btn-primary:hover { background-color: #003d6b; }
+
         .btn-info { background-color: #6f42c1; border: none; color: white; padding: 12px; font-weight: bold; border-radius: 8px; }
         .btn-info:hover { background-color: #553098; color: white; }
+
         .btn-calc { background-color: #e67e22; border: none; color: white; padding: 12px; font-weight: bold; border-radius: 8px; }
         .btn-calc:hover { background-color: #d35400; color: white; }
         
@@ -93,7 +119,7 @@
         /* Experiment-länken nere under rutorna */
         .experiment-link {
             display: inline-block;
-            margin-top: 30px;
+            margin-top: 32px;
             color: #6c757d;
             text-decoration: none;
             font-size: 0.9rem;
@@ -106,9 +132,9 @@
             text-decoration: underline;
         }
 
-        /* För att säkerställa att raderna håller ihop snyggt i 2x2 */
+        /* Anpassad maxbredd för 3 kolumner på större skärmar */
         .card-container {
-            max-width: 1000px;
+            max-width: 1240px;
             margin: 0 auto;
         }
     </style>
@@ -129,26 +155,26 @@
     <div class="container mb-5 card-container">
         <div class="row g-4 justify-content-center">
             
-            <!-- KORT 1: Kvartalsuppföljning -->
-            <div class="col-md-6">
-                <div class="card card-primary h-100 p-4">
+            <!-- RAD 1, KORT 1: Befolkningsbarometern -->
+            <div class="col-12 col-md-6 col-lg-4">
+                <div class="card card-pop h-100 p-4">
                     <div class="card-body text-center d-flex flex-column">
-                        <div class="mb-3"><span style="font-size: 3rem;">📊</span></div>
-                        <h3 class="card-title mb-2">Kvartalsuppföljning</h3>
-                        <p class="card-text text-muted mb-4">Långsiktiga trender gällande befolkning, jobb och bostäder för Linköping.</p>
+                        <div class="mb-3"><span style="font-size: 3rem;">👥</span></div>
+                        <h3 class="card-title mb-2">Befolknings&shy;barometern</h3>
+                        <p class="card-text text-muted mb-4">Månatlig uppföljning av den demografiska utvecklingen.</p>
                         <div class="mt-auto">
-                            <a href="Min_Diagramportal/dashboard_px.html" class="btn btn-primary w-100">Öppna Dashboard</a>
+                            <a href="Min_Diagramportal/befolkningsbarometern.html" class="btn btn-pop w-100">Öppna Barometern</a>
                         </div>
                     </div>
                 </div>
             </div>
 
-            <!-- KORT 2: Månadsbarometern -->
-            <div class="col-md-6">
+            <!-- RAD 1, KORT 2: Månadsbarometern -->
+            <div class="col-12 col-md-6 col-lg-4">
                 <div class="card card-success h-100 p-4">
                     <div class="card-body text-center d-flex flex-column">
                         <div class="mb-3"><span style="font-size: 3rem;">📈</span></div>
-                        <h3 class="card-title mb-2">Månadsbarometern</h3>
+                        <h3 class="card-title mb-2">Månads&shy;barometern</h3>
                         <p class="card-text text-muted mb-4">Månatlig måluppföljning av kommunens mest kritiska indikatorer.</p>
                         <div class="mt-auto">
                             <a href="Min_Diagramportal/manadsbarometern.html" class="btn btn-success w-100">Öppna Barometern</a>
@@ -157,8 +183,36 @@
                 </div>
             </div>
 
-            <!-- KORT 3: Basstatistik om Linköping -->
-            <div class="col-md-6">
+            <!-- RAD 1, KORT 3: Tillväxt- & Balansbarometern -->
+            <div class="col-12 col-md-6 col-lg-4">
+                <div class="card card-growth h-100 p-4">
+                    <div class="card-body text-center d-flex flex-column">
+                        <div class="mb-3"><span style="font-size: 3rem;">⚖️</span></div>
+                        <h3 class="card-title mb-2">Tillväxt- &amp; Balansbarometern</h3>
+                        <p class="card-text text-muted mb-4">Sammanvägd analys av tillväxt och trender för befolkning, jobb och bostads&shy;byggande jämfört med andra kommuner.</p>
+                        <div class="mt-auto">
+                            <a href="Min_Diagramportal/dashboard_linkoping_scb.html" class="btn btn-growth w-100">Öppna Barometern</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- RAD 2, KORT 4: Kvartalsuppföljning -->
+            <div class="col-12 col-md-6 col-lg-4">
+                <div class="card card-primary h-100 p-4">
+                    <div class="card-body text-center d-flex flex-column">
+                        <div class="mb-3"><span style="font-size: 3rem;">📊</span></div>
+                        <h3 class="card-title mb-2">Kvartal&shy;suppföljning</h3>
+                        <p class="card-text text-muted mb-4">Långsiktiga trender gällande befolkning, jobb och bostäder för Linköping.</p>
+                        <div class="mt-auto">
+                            <a href="Min_Diagramportal/dashboard_px.html" class="btn btn-primary w-100">Öppna Dashboard</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- RAD 2, KORT 5: Basstatistik -->
+            <div class="col-12 col-md-6 col-lg-4">
                 <div class="card card-info h-100 p-4">
                     <div class="card-body text-center d-flex flex-column">
                         <div class="mb-3"><span style="font-size: 3rem;">📅</span></div>
@@ -171,8 +225,8 @@
                 </div>
             </div>
 
-            <!-- KORT 4: Statistiska beräkningar (NY!) -->
-            <div class="col-md-6">
+            <!-- RAD 2, KORT 6: Statistiska beräkningar -->
+            <div class="col-12 col-md-6 col-lg-4">
                 <div class="card card-calc h-100 p-4">
                     <div class="card-body text-center d-flex flex-column">
                         <div class="mb-3"><span style="font-size: 3rem;">🧮</span></div>
@@ -198,7 +252,7 @@
 
     <div class="footer">
         <div class="container">
-            <p>© Utvecklad av Analys & Utredning, Linköpings kommun 2026 • Version 2.3</p>
+            <p>© Utvecklad av Analys &amp; Utredning, Linköpings kommun 2026 • Version 2.4</p>
         </div>
     </div>
 

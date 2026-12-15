@@ -1162,7 +1162,7 @@
         <div class="logga-titel-container">
             <img src="Img/Linkopingsloggo.png" alt="Linköpings kommun" class="logotyp" onerror="this.style.display='none'">
             <div>
-                <h1 class="header-title">Tillväxt- och Balansbarometern</h1>
+                <h1 class="header-title">Tillväxt- & Balansbarometern</h1>
                 <p class="header-subtitle">Befolkning, åldersgrupper, sysselsättning och bostadsbyggande</p>
             </div>
         </div>
@@ -2297,7 +2297,8 @@ function populatePeriodSelector() {
     lbl.textContent = isQ ? "Valt kvartal (senaste högst upp)" : "Vald månad (senaste högst upp)";
 
     const maxOpts = isQ ? 41 : 121; // Senaste 10 åren + 1 period
-    const minIdx  = Math.max(0, periods.length - maxOpts);
+    const first2010Idx = Math.max(0, periods.findIndex(p => Number(String(p).slice(0, 4)) >= 2010));
+    const minIdx  = Math.max(first2010Idx, periods.length - maxOpts);
     const selectablePeriods = periods.slice(minIdx);
 
     const latestCode = periods[periods.length - 1];
@@ -4148,12 +4149,13 @@ let rel6aDrawerOpen      = false;    // klickbar KPI-panel för 290-kommunsranki
 let rel6aDrawerPopFilter = "all";    // "all" | "ge20k" | "ge50k"
 let rel6aDrawerLagMode   = "active"; // "active" (vid aktivt lag) | "own_peak" (varje kommuns egen topp)
 
+// ---------- ÄNDRA HÄR FÖR ATT TA MED FLER ÅR I ANALYSEN ----------
 function relSliceQuarterRange(qPeriods, mode) {
     const nQ = qPeriods.length;
-    if (nQ === 0 || mode === "all") return { s: 0, e: nQ - 1, label: "hela perioden" };
+    if (nQ === 0) return { s: 0, e: -1, label: "hela perioden" };
     if (mode === "10y") return { s: Math.max(0, nQ - 40), e: nQ - 1, label: "senaste 10 åren" };
     if (mode === "5y")  return { s: Math.max(0, nQ - 20), e: nQ - 1, label: "senaste 5 åren" };
-    let y0 = 2000, y1 = 2099, label = mode;
+    let y0 = 2010, y1 = 2099, label = "hela perioden (från 2010)";
     if (mode === "2010_2019") { y0 = 2010; y1 = 2019; label = "2010–2019"; }
     else if (mode === "2015_2022") { y0 = 2015; y1 = 2022; label = "2015–2022"; }
     else if (mode === "2020_now")  { y0 = 2020; y1 = 2099; label = "2020–senaste"; }
@@ -4623,6 +4625,7 @@ function renderRelLeadLag(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         `<p><strong>Vad diagrammets form säger om ${regName}:</strong> ${mainProf.summary} ${sigTxt}</p>` +
         compComparePara +
         relGuideBoxHtml("Så tolkar du korrelogrammet & kommunens funktion", [
+            `<strong>Vad är 95 %-brusgränsen?</strong> De streckade gränslinjerna runt 0 i korrelogrammet är ett säkerhetsband mot slumpen. Två helt oberoende kurvor kan råka röra sig lite åt samma håll av ren tillfällighet – <em>brusgränsen</em> visar hur hög en stapel måste vara för att med 95 % säkerhet skiljas från slumpmässigt brus. Staplar <strong>innanför bandet</strong> tolkas som brus eller inget säkert samband, medan staplar <strong>tydligt utanför</strong> ger statistiskt stöd för ett verkligt samband.`,
             `<strong>Vad lutningen & "döda ändar" (under brusgränsen) avslöjar:</strong> Att en ände faller under brusgränsen betyder att sambandet dör ut där. Det viktiga är <em>vilken</em> sida som ligger högt och vilken som dör ut:`,
             `<strong>Högerlutad kulle (+2K till +6K, svagt längst till vänster) – Utbudsstyrd funktion:</strong> Typiskt för en växande universitets- och tillväxtstad som <em>Linköping</em> med ständig underliggande efterfrågan/bostadskö. När bostäder väl påbörjas omsätts de i inflyttning och folkökning efter ca 1 års byggtid, medan gammal folkökning för 2 år sedan (<em>−8K</em>) säger lite om dagens byggstarter.`,
             `<strong>Vänsterlutad profil (−8K till 0K, faller under brusgräns på högersidan) – Efterfrågestyrd / reaktiv funktion:</strong> Typiskt för t.ex. <em>övriga kommuner i Östergötland</em> eller storstadsregioner där befolknings- och flyttvågor kommer först och byggandet reagerar i efterhand. Påbörjade bostäder idag har då svag (eller ingen) koppling till folkökningen om 1–2 år (<em>+4K till +8K</em>) – ofta har den ursprungliga befolkningsvågen hunnit klinga av när projekten väl är igång.`,
@@ -5167,6 +5170,7 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     const rawLagVal  = String((document.getElementById("sel-rel-lag") || { value: "auto" }).value || "auto").trim();
     const def        = REL_PAIR_DEFS[pairKey] || REL_PAIR_DEFS.pab_fo;
     const compProse  = proseRegionName(compSpec.label);
+    const first2010QIdx = Math.max(0, qPeriods.findIndex(q => Number(String(q).slice(0, 4)) >= 2010));
 
     // Transformera serierna (Nivå R4/R12 eller trendrensade vändpunkter)
     const lkpgX = relTransformSeriesFor6A(packs.lkpg[def.xKey], rel6bTrendMode);
@@ -5278,18 +5282,48 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         ? ` <em>Observera att hög förklaringsgrad (R² = ${fDec(rollLkpg.latest.r2, 0, false, " %")}) här avser <strong>motrörelse</strong> (negativt r), inte samgående.</em>`
         : "";
 
-    // Epoksummering
+    // Epoksummering (klartext om fas-skiften och optimal ledtid)
     const validEpL = epLkpg.filter(e => e.r !== null);
     let epPara = "";
     if (validEpL.length >= 2) {
-        const hiEp = [...validEpL].sort((a, b) => b.r - a.r)[0];
-        const loEp = [...validEpL].sort((a, b) => a.r - b.r)[0];
+        const hiEp  = [...validEpL].sort((a, b) => b.r - a.r)[0];
+        const loEp  = [...validEpL].sort((a, b) => a.r - b.r)[0];
+        const lastEp = validEpL[validEpL.length - 1];
+        const prevEps = validEpL.slice(0, -1);
+        const prevPos = prevEps.some(e => e.r >= 0.30);
+
+        let regimeNote = "";
+        if (lastEp.r <= -0.25 && prevPos) {
+            regimeNote = ` I den senaste epoken (<strong>${lastEp.label}</strong>) har sambandet slagit om till motrörelse (r = ${fDec(lastEp.r, 2, true)}), vilket är typiskt vid snabba konjunktur- eller räntechocker.`;
+        } else if (hiEp === lastEp && lastEp.r >= 0.35) {
+            regimeNote = ` Sambandet är tvärtom som allra starkast i den senaste epoken (<strong>${lastEp.label}</strong>).`;
+        } else if (hiEp.r >= 0.35 && loEp.r >= 0.25) {
+            regimeNote = ` Sambandet har hållit sig positivt i samtliga konjunkturfaser.`;
+        }
+
+        const fmtEpK = (k) => (k === 0 ? "0K" : `${k > 0 ? "+" : "−"}${Math.abs(k)}K`);
         const lagSeq = epLkpg.filter(e => e.bestK !== null)
-            .map(e => `${e.label.split(" ")[0]}: <strong>${e.bestK > 0 ? "+" : (e.bestK < 0 ? "−" : "")}${Math.abs(e.bestK)}K${e.bestR < 0 ? "*" : ""}</strong>`)
+            .map(e => `${e.label.split(" ")[0]}: <strong>${fmtEpK(e.bestK)}${e.bestR < 0 ? "*" : ""}</strong>`)
             .join(" → ");
+
+        let latestLagExplain = "";
+        if (lastEp && lastEp.bestK !== null) {
+            if (lastEp.bestR < 0) {
+                latestLagExplain = ` I senaste fasen är den starkaste träffen (${fmtEpK(lastEp.bestK)}*, r = ${fDec(lastEp.bestR, 2, true)}) en <strong>motfas</strong> – kurvorna har alltså rört sig åt motsatt håll snarare än i takt.`;
+            } else if (lastEp.bestK > 0) {
+                latestLagExplain = ` I senaste fasen har <strong>${def.xLbl}</strong> gått cirka <strong>${lastEp.bestK} kvartal före</strong> ${def.yLbl} (r = ${fDec(lastEp.bestR, 2, true)}).`;
+            } else if (lastEp.bestK < 0) {
+                latestLagExplain = ` I senaste fasen har <strong>${def.yLbl}</strong> i stället rört sig cirka <strong>${Math.abs(lastEp.bestK)} kvartal före</strong> ${def.xLbl} (r = ${fDec(lastEp.bestR, 2, true)}).`;
+            } else {
+                latestLagExplain = ` I senaste fasen har variablerna rört sig <strong>samtidigt (0K)</strong> (r = ${fDec(lastEp.bestR, 2, true)}).`;
+            }
+        }
+
         epPara =
-            ` Sett per konjunkturepok var sambandet i Linköping starkast under <strong>${hiEp.label}</strong> (r = ${fDec(hiEp.r, 2, true)}) och svagast under <strong>${loEp.label}</strong> (r = ${fDec(loEp.r, 2, true)}).` +
-            (lagSeq ? ` Starkaste enskilda förskjutning per epok: ${lagSeq} (* = negativt r/motfas).` : "");
+            `<p><strong>Epokjämförelse (samband över konjunkturfaser):</strong> ` +
+            `Vid vald förskjutning (${lagLbl}) var sambandet i Linköping starkast under <strong>${hiEp.label}</strong> (r = ${fDec(hiEp.r, 2, true)}) och svagast under <strong>${loEp.label}</strong> (r = ${fDec(loEp.r, 2, true)}).${regimeNote}` +
+            (lagSeq ? ` I Diagram 2 (<em>Optimal lag per epok</em>) blir starkaste förskjutning per fas: ${lagSeq}.${latestLagExplain}` : "") +
+            `</p>`;
     }
 
     // Balanstal: Folkökning (R12) / Färdigställda bostäder (R4) + nivåer per 1 000 inv.
@@ -5305,6 +5339,13 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     const balRik  = rel6bCalcBalanceSeries(rikBalCodes, qPeriods, popIdxMap);
 
     let balVerdictTxt = "";
+    const avgFrom2010 = (arr) => {
+        const vals = (arr || []).slice(first2010QIdx).filter(v => v !== null && v !== undefined && !Number.isNaN(v));
+        return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+    };
+    const meanRatio2010 = avgFrom2010(balLkpg.ratio) ?? balLkpg.meanRatio;
+    const meanFo1k2010  = avgFrom2010(balLkpg.foPer1k) ?? balLkpg.meanFo1k;
+    const meanFar1k2010 = avgFrom2010(balLkpg.farPer1k) ?? balLkpg.meanFar1k;
     if (balLkpg.latestRatio !== null) {
         const bStatus = balLkpg.latestRatio > 2.1
             ? "<strong>befolkningen växer snabbare än nybyggandet</strong> (högt efterfrågetryck / underskott)"
@@ -5312,10 +5353,10 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
                 ? "<strong>nybyggandet hinner ikapp folkökningen</strong> (eller speglar en hög andel mindre lägenheter)"
                 : "<strong>grov balans</strong> mellan nybyggande och folkökning (nära riktvärdet ~2,1 pers/hushåll)");
         const per1kContext = (balLkpg.latestFo1k !== null && balLkpg.latestFar1k !== null)
-            ? ` Bakom kvoten ligger en folkökning på <strong>${fDec(balLkpg.latestFo1k, 1)}</strong> per 1 000 inv. (snitt sedan 2010: ${fDec(balLkpg.meanFo1k, 1)}) och <strong>${fDec(balLkpg.latestFar1k, 1)}</strong> färdigställda bostäder per 1 000 inv. (snitt: ${fDec(balLkpg.meanFar1k, 1)}; ${compProse} nu: ${balComp.latestFar1k !== null ? fDec(balComp.latestFar1k, 1) : "–"}).`
+            ? ` Bakom kvoten ligger en folkökning på <strong>${fDec(balLkpg.latestFo1k, 1)}</strong> per 1 000 inv. (snitt sedan 2010: ${fDec(meanFo1k2010, 1)}) och <strong>${fDec(balLkpg.latestFar1k, 1)}</strong> färdigställda bostäder per 1 000 inv. (snitt: ${fDec(meanFar1k2010, 1)}; ${compProse} nu: ${balComp.latestFar1k !== null ? fDec(balComp.latestFar1k, 1) : "–"}).`
             : "";
         balVerdictTxt =
-            `<p><strong>Balanstal (nivåfrågan – bygger vi för lite eller för mycket?):</strong> Senaste 12 månaderna (t.o.m. ${curQ}) motsvarar Linköpings folkökning <strong>${fDec(balLkpg.latestRatio, 2)} nya invånare per färdigställd bostad</strong> (snitt sedan 2010: ${fDec(balLkpg.meanRatio, 2)}; ${compProse} nu: <strong>${balComp.latestRatio !== null ? fDec(balComp.latestRatio, 2) : "–"}</strong>). Det pekar mot att ${bStatus}.${per1kContext}</p>`;
+            `<p><strong>Balanstal (nivåfrågan – bygger vi för lite eller för mycket?):</strong> Senaste 12 månaderna (t.o.m. ${curQ}) motsvarar Linköpings folkökning <strong>${fDec(balLkpg.latestRatio, 2)} nya invånare per färdigställd bostad</strong> (snitt sedan 2010: ${fDec(meanRatio2010, 2)}; ${compProse} nu: <strong>${balComp.latestRatio !== null ? fDec(balComp.latestRatio, 2) : "–"}</strong>). Det pekar mot att ${bStatus}.${per1kContext}</p>`;
     }
 
     // Skarpare jämförelsestycke mot valt urval och riket (rättar "skiftar olika"-buggen)
@@ -5355,15 +5396,22 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         `6B. Stabilitet, skiften & balanstal – Linköping: ${def.xLbl} ↔ ${def.yLbl} (${fDec(effWinQ / 4, 1)}-årsfönster, lag ${lagLbl})`;
     document.getElementById("analysis-body").innerHTML =
         `<p>Med ett rullande <strong>${effWinQ}-kvartalsfönster (${fDec(effWinQ / 4, 1)} år)</strong> vid förskjutning <strong>${lagLbl}</strong> på ${modeTxt} visar Linköping ${stabVerdict}. I det senaste fönstret (<strong>${startW}–${curQ}</strong>) är korrelationen <strong>r = ${fDec(curR, 2, true)}</strong> (R² = ${fDec(rollLkpg.latest.r2, 0, false, " %")}), vilket ${shiftVerdict}.${r2NegWarn}${lagHintTxt}</p>` +
-        `<p><strong>Spann och konjunkturepoker:</strong> Över tid har Linköpings rullande samband rört sig mellan en topp på <strong>${fDec(rollLkpg.maxPt.r, 2, true)}</strong> (fönster t.o.m. ${qPeriods[rollLkpg.maxPt.i]}) och en botten på <strong>${fDec(rollLkpg.minPt.r, 2, true)}</strong> (t.o.m. ${qPeriods[rollLkpg.minPt.i]}), ett spann på ${fDec(spanR, 2)}.${epPara}</p>` +
+        `<p><strong>Spann över tid:</strong> Linköpings rullande samband har rört sig mellan en topp på <strong>${fDec(rollLkpg.maxPt.r, 2, true)}</strong> (fönster t.o.m. ${qPeriods[rollLkpg.maxPt.i]}) och en botten på <strong>${fDec(rollLkpg.minPt.r, 2, true)}</strong> (t.o.m. ${qPeriods[rollLkpg.minPt.i]}), ett spann på ${fDec(spanR, 2)}.</p>` +
+        epPara +
         balVerdictTxt +
         comp6bPara +
         relGuideBoxHtml("Så tolkar du stabilitet, balanstal, R² och brusgräns i 6B", [
             `<strong>Två kompletterande frågor i Diagram 1 & 2:</strong> <em>Rullande korrelation / Epokjämförelse</em> svarar på om kurvorna rör sig i takt eller har glidit isär. <em>Balanstalet (Folkökning / ny bostad)</em> och <em>Byggande vs. Folkökning (per 1k)</em> svarar på nivåfrågan: bygger vi för lite (&gt; ~2,1) eller hinner byggandet ikapp (&lt; ~1,5)?`,
+            `<strong>Vad "Förskjutning i rullande r" och förkortningarna (X, Y, kv, +K / −K) betyder:</strong> I rullistan väljer du vilken tidsskillnad som testas mellan <strong>X (${def.xLbl})</strong> och <strong>Y (${def.yLbl})</strong>. Både <strong>kv</strong> och <strong>K</strong> står för <em>kvartal</em> (2 kv = ett halvår, 4 kv = 1 år):<br>` +
+            `• <strong>X leder Y med 2 kv / 4 kv (1 år)</strong> – motsvarar <strong>+2K / +4K</strong> (eller t.ex. <strong>+3K</strong> i texten): <em>${def.xLbl}</em> ligger före i tiden. Vi testar alltså om en förändring i ${def.xLbl} idag slår igenom i ${def.yLbl} ett halvår eller ett år senare.<br>` +
+            `• <strong>0 kv (samtidigt)</strong> – motsvarar <strong>0K</strong>: båda serierna jämförs under exakt samma kvartal.<br>` +
+            `• <strong>Y leder X med 2 kv / 4 kv (1 år)</strong> – motsvarar <strong>−2K / −4K</strong>: omvänd ordning där <em>${def.yLbl}</em> rör sig först och ${def.xLbl} reagerar i efterhand.<br>` +
+            `Samma <code>+K / 0K / −K</code>-notering återkommer i den löpande analystexten och i Diagram 2 (<em>Optimal lag per epok</em>) så att du direkt ser hur ditt val i rullistan förhåller sig till den historiskt starkaste förskjutningen.`,
+            `<strong>Så läser du Epokjämförelse (r) och Optimal lag per epok:</strong> Historiken delas in i konjunkturfaser för att visa om sambandet håller i alla väder eller bara i vissa skeden. I <em>Epokjämförelse (r)</em> visas sambandet vid din valda förskjutning (${lagLbl}): plus = kurvorna rör sig i takt, minus = åt motsatt håll. I <em>Optimal lag per epok</em> testas vilken tidsskillnad som gav starkast träff i respektive fas: <strong>+K</strong> betyder att <em>${def.xLbl}</em> gick före, <strong>0K</strong> betyder samtidigt (inte saknad data) och <strong>−K</strong> betyder att <em>${def.yLbl}</em> gick före. En <strong>stjärna (*) och röd ram</strong> betyder <em>motfas</em> (negativt r) – kurvorna har rört sig åt motsatt håll, ofta p.g.a. en snabb chock eller kort period, och ska tolkas som ett sambandsbrott snarare än en stabil ny ledtid.`,
             `<strong>Se upp för två klassiska tolkningsfällor:</strong> (1) <em>R²-fällan</em> – eftersom R² = r² alltid är positivt kan en stark <strong>negativ</strong> motrörelse (r = −0,72) se ut precis som ett starkt positivt samband (r = +0,72) i R²-diagrammet. Kolla alltid tecknet i <em>Rullande korrelation (r)</em>. (2) <em>Lag 0-fällan</em> – för <em>Påbörjade bostäder</em> tar byggtiden ca 1 år (+4 kv.); mäter man vid 0 kv. under en snabb konjunkturvändning kan kurvorna hamna i ren motfas.`,
             `<strong>Nämnareffekt i Balanstalet:</strong> Om färdigställda bostäder tillfälligt faller mycket lågt under ett enskilt år kan kvoten <em>Folkökning / ny bostad</em> spika uppåt kraftigt trots måttlig befolkningstillväxt. Läs därför alltid ihop kvoten med vyn <em>Byggande vs. Folkökning (per 1k)</em>.`,
-            `<strong>Varför 95 %-brusgränsen är högre här (±${winCrit ? fDec(winCrit, 2) : "0,49"}) än i 6A:</strong> Ett ${effWinQ}-kvartalsfönster innehåller bara ${effWinQ} datapunkter i taget, vilket kräver starkare korrelation för att skiljas från slumpmässigt brus. Samtidigt kan en mycket "platt" period med liten variation ge låg korrelation trots att sambandet i grunden finns kvar.`,
-            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort ovan för att ranka alla 290 kommuner efter senaste rullande r, störst skifte eller andel signifikanta fönster.`
+            `<strong>Vad är 95 %-brusgränsen (och varför är den högre här än i 6A)?</strong> Brusgränsen är det streckade säkerhetsbandet runt 0 i diagrammet. Två helt oberoende kurvor kan av ren slump råka röra sig lite åt samma håll under en period – <em>brusgränsen</em> visar hur stark korrelationen måste vara för att med 95 % säkerhet skiljas från sådant slumpmässigt brus. Ligger kurvan <strong>innanför bandet</strong> går det inte att säkerställa ett verkligt samband; bryter den <strong>tydligt utanför</strong> finns statistiskt stöd för att kurvorna faktiskt hänger ihop. I 6B hamnar gränsen högre (±${winCrit ? fDec(winCrit, 2) : "0,49"}) än i 6A eftersom ett rullande ${effWinQ}-kvartalsfönster bara innehåller ${effWinQ} datapunkter åt gången (färre punkter kräver starkare utslag för att utesluta slump). Samtidigt kan en mycket "platt" period med liten variation ge låg korrelation trots att sambandet i grunden finns kvar.`,
+            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort nedan för att ranka alla 290 kommuner efter senaste rullande r, störst skifte eller andel signifikanta fönster.`
         ]);
 
     renderKpiCards([
@@ -5424,8 +5472,8 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     ]);
 
     // Diagram 1
-    let firstPlotIdx = rollLkpg.rArr.findIndex((v, i) => v !== null || rollComp.rArr[i] !== null || rollRik.rArr[i] !== null);
-    if (firstPlotIdx < 0) firstPlotIdx = 0;
+    let firstPlotIdx = rollLkpg.rArr.findIndex((v, i) => i >= first2010QIdx && (v !== null || rollComp.rArr[i] !== null || rollRik.rArr[i] !== null));
+    if (firstPlotIdx < 0) firstPlotIdx = first2010QIdx;
     const lbls1 = qPeriods.slice(firstPlotIdx);
     const isR2Mode = (chartModes.rel_6b_c1 === "r2");
 
@@ -5469,8 +5517,8 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     const trendTag = rel6bTrendMode === "diff" ? " • Trendrensade vändpunkter" : "";
 
     if (chartModes.rel_6b_c2 === "bal_ratio") {
-        let bStart = balLkpg.ratio.findIndex(v => v !== null);
-        if (bStart < 0) bStart = 3;
+        let bStart = balLkpg.ratio.findIndex((v, i) => i >= first2010QIdx && v !== null);
+        if (bStart < 0) bStart = first2010QIdx;
         const bLbls = qPeriods.slice(bStart);
         const ref21 = bLbls.map(() => 2.1);
 
@@ -5494,8 +5542,8 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
             options: addYGrace(baseChartOptions("Nya invånare per färdigställd bostad"), "5%", false)
         });
     } else if (chartModes.rel_6b_c2 === "bal_per1k") {
-        let bStart = balLkpg.foPer1k.findIndex(v => v !== null);
-        if (bStart < 0) bStart = 3;
+        let bStart = balLkpg.foPer1k.findIndex((v, i) => i >= first2010QIdx && v !== null);
+        if (bStart < 0) bStart = first2010QIdx;
         const bLbls = qPeriods.slice(bStart);
 
         document.getElementById("chart2-title").textContent =
@@ -5520,7 +5568,7 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         document.getElementById("chart2-title").textContent =
             `Optimal eftersläpning (kvartal) per konjunkturepok`;
         document.getElementById("chart2-sub").textContent =
-            `+K: ${def.xLbl} före • −K: ${def.yLbl} före • * (röd kant) = starkaste träffen är negativt r / motfas${trendTag}`;
+       `+K = ${def.xLbl} före • 0K = samtidigt • −K = ${def.yLbl} före • * (röd ram) = motfas (negativt r, kurvorna går åt motsatt håll)${trendTag}`;
 
         const epSources = [epLkpg, epComp, epRik];
         const epLagLabelPlugin = {
@@ -5554,12 +5602,15 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         opts2.plugins.tooltip = {
             callbacks: {
                 label: (item) => {
-                    const idx = item.dataIndex;
-                    const src = epSources[item.datasetIndex][idx];
-                    if (!src || src.bestK === null) return `${item.dataset.label}: ej beräknat`;
-                    const negTxt = src.bestR < 0 ? " [motfas]" : "";
-                    return `${item.dataset.label}: ${src.bestK > 0 ? "+" : ""}${src.bestK} kv. (topp r = ${fDec(src.bestR, 2, true)})${negTxt}`;
-                }
+               const idx = item.dataIndex;
+               const src = epSources[item.datasetIndex][idx];
+               if (!src || src.bestK === null) return `${item.dataset.label}: ej beräknat`;
+               const dirTxt = src.bestK === 0
+                   ? "0 kv. (samtidigt)"
+                   : (src.bestK > 0 ? `+${src.bestK} kv. (${def.xLbl} före)` : `−${Math.abs(src.bestK)} kv. (${def.yLbl} före)`);
+               const negTxt = src.bestR < 0 ? " • OBS: motfas (rör sig åt motsatt håll)" : "";
+               return `${item.dataset.label}: ${dirTxt} • r = ${fDec(src.bestR, 2, true)}${negTxt}`;
+           }
             }
         };
 
@@ -5583,7 +5634,7 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         document.getElementById("chart2-title").textContent =
             `Samband (r) per konjunkturepok vid lag ${lagLbl}`;
         document.getElementById("chart2-sub").textContent =
-            `Jämför om sambandet förstärkts, legat stadigt eller brutits i olika faser (Linköping vs ${compProse} och riket)${trendTag}`;
+            `Samband vid vald förskjutning (${lagLbl}) i varje konjunkturfas • Plus = rör sig i takt • Minus = rör sig åt motsatt håll${trendTag}`;
 
         const opts2 = baseChartOptions("Korrelation (r)");
         opts2.scales.y = { ...(opts2.scales.y || {}), min: -1, max: 1 };
@@ -6042,7 +6093,7 @@ function renderRelJobsHousing(compSpec, qPeriods, popIdxMap, secIdxMap, secData,
             `<strong>Varför vi använder rullande 4-kvartalssnitt (R4):</strong> Rå kvartalsdata i BAS påverkas starkt av sommarjobb och säsongsmönster (Q3 avviker kraftigt från Q1). Att jämföra ett enskilt Q1 med ett enskilt Q3 kan förvränga både nivån och tecknet på nettopendlingen – R4-medelvärdet ger en rättvisande och säsongsrensad bild.`,
             `<strong>Bas-effekten i en arbetsmarknadsmotor:</strong> När en kommun har arbetsplatskvot över 100 % (Linköping 112 %) växer antalet nettoinpendlare <em>i antal personer</em> även om jobb och boende växer i exakt samma procenttakt. Vill kommunen minska pendlingsberoendet måste alltså boendetillväxten ligga <strong>högre</strong> än jobbtillväxten.`,
             `<strong>Arbetsplatskvot vs. Dekomponering per 1 000 inv.:</strong> <em>Dekomponering (per 1k)</em> gör det möjligt att rättvist jämföra Linköpings jobb- och boendetillskott mot större/mindre jämförelseurval i samma skala, medan <em>Jobb vs. Boende (urval)</em> visar vilka enskilda städer som stärkt respektive försvagat sin arbetsplatskvot.`,
-            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort ovan för att ranka alla 290 kommuner efter arbetsplatskvot, kvotskifte, jobbtillväxt, boendetillväxt eller nettopendling.`
+            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort nedan för att ranka alla 290 kommuner efter arbetsplatskvot, kvotskifte, jobbtillväxt, boendetillväxt eller nettopendling.`
         ]);
 
     renderKpiCards([
@@ -6934,7 +6985,7 @@ function renderRelCrossSection(compSpec, qPeriods, popIdxMap, secIdxMap, secData
             relGuideBoxHtml("Så tolkar du länsjämförelsen & residensstadens roll", [
                 `<strong>Omland − Residensstad (Diagram 2):</strong> Positiva staplar (petrolgröna) visar län där övriga kommuner som helhet växer starkare än residensstaden. Negativa staplar (skifferblå) visar län där residensstaden ligger över sitt omland.`,
                 `<strong>Residensstadens lyft på länet:</strong> Väger in hur stor andel av länets befolkning residensstaden utgör. En stor residensstad som växer snabbare än omlandet ger ett stort lyft på hela länets siffra.`,
-                `<strong>Klickbara KPI-kort & helskärm:</strong> Klicka på valfritt KPI-kort ovan för att se komplett länsranking, eller klicka på bakgrunden i Diagram 1 för att förstora spridningsdiagrammet.`
+                `<strong>Klickbara KPI-kort & helskärm:</strong> Klicka på valfritt KPI-kort nedan för att se komplett länsranking, eller klicka på bakgrunden i Diagram 1 för att förstora spridningsdiagrammet.`
             ]);
 
         renderKpiCards([
@@ -7248,8 +7299,9 @@ function renderRelCrossSection(compSpec, qPeriods, popIdxMap, secIdxMap, secData
                 ? `En högbyggande student- eller universitetsstad (t.ex. <em>Lund</em>) kan få negativ residual trots stark utveckling eftersom många små lägenheter/studentbostäder ger färre invånare per bostad än riksnormen. En kommun med låg eller måttlig byggtakt (t.ex. <em>Motala</em>) får i stället negativ residual på grund av <em>inrikes utflyttning eller födelseunderskott</em>. Hög positiv residual (t.ex. <em>Jönköping</em>) visar tvärtom hög befolkningsutväxling per ny bostad (starkt födelseöverskott, barnfamiljer och större bostäder).`
                 : `En positiv residual visar starkare utfall i Y än modellen förutspår givet X; en negativ visar svagare utväxling.`}`,
             `<strong>Skillnaden mellan de två rullistorna:</strong> <em>Urval i regression</em> styr <strong>vilka kommuner som ritas i spridningsdiagrammet och bildar trendlinjen</strong> (samt nedbrytningen i Diagram 2). <em>Jämför Linköping med</em> styr <strong>vilka kommuner som gulmarkeras och jämförs mot Linköping</strong> i text och residualdiagram.`,
+            `<strong>Vad SKR-grupper (t.ex. B3) betyder:</strong> Sveriges Kommuner och Regioners (SKR) kommungruppsindelning delar in landets 290 kommuner i <strong>3 huvudgrupper (A–C) och 9 kommungrupper</strong> utifrån tätortsstorlek, närhet till större tätort och pendlingsmönster. Linköping tillhör <strong>B3 (Större stad)</strong> – totalt 23 kommuner med minst 50 000 invånare (varav minst 40 000 i största tätorten) – vilket ger en mer rättvisande jämförelse än att mäta mot storstäder (A1) eller mindre pendlings- och landsbygdskommuner.`,
             `<strong>Varför lutningen (β) ibland sticker iväg i små grupper (n &lt; 20*):</strong> I små urval (t.ex. Östergötlands 13 kommuner) kan smal spridning i X och enstaka ytterligheter tippa regressionslinjen kraftigt – läs därför alltid β tillsammans med r och antal kommuner (n).`,
-            `<strong>Klickbara KPI-kort & helskärm:</strong> Klicka på valfritt KPI-kort ovan för att öppna Topp 10 / Botten 10 bland Sveriges 290 kommuner, eller klicka på bakgrunden i Diagram 1 för helskärm.`
+            `<strong>Klickbara KPI-kort & helskärm:</strong> Klicka på valfritt KPI-kort nedan för att öppna Topp 10 / Botten 10 bland Sveriges 290 kommuner, eller klicka på bakgrunden i Diagram 1 för helskärm.`
         ]);
 
     renderKpiCards([
@@ -8347,10 +8399,10 @@ function renderZBarometer(compSpec, popIdx, secIdx, houIdx, basData, secData, ba
         relGuideBoxHtml("Så tolkar du Z-score, obalansmått och de 6 pelarna", [
             `<strong>De 6 pelarna i barometern (2 per område):</strong> <em>Demografi:</em> <strong>Nettoflyttning</strong> och <strong>Födelseöverskott</strong> (per tusen invånare, R12) • <em>Arbetsmarknad:</em> <strong>Jobbtillväxt</strong> (dagbefolkning, %/år, R4) och <strong>Sysselsättningsgrad</strong> (%, R4, aktiv BAS-ålder) • <em>Bostäder:</em> <strong>Påbörjade bostäder</strong> och <strong>Färdigställda bostäder</strong> (per tusen invånare, R4).`,
             `<strong>Vad Z-score (σ) betyder:</strong> <code>0,0 σ</code> är normalvärdet (snittet). <code>+1,0 σ</code> betyder tydligt över normalt (ungefär topp 16 %), <code>−1,0 σ</code> tydligt under normalt. Eftersom alla sex nyckeltal omvandlas till standardavvikelser kan de jämföras och vägas samman i samma skala.`,
-            `<strong>Två olika frågor – välj referensram ovan:</strong> <em>Konjunktur-Z</em> jämför Linköping mot Linköpings egen historik (2010– för demografi/bostäder; BAS 2021– för arbetsmarknad) och svarar på <em>"Var i konjunkturen står vi?"</em>. <em>Benchmark-Z</em> jämför mot Sveriges 290 kommuner eller SKR B3 just nu och svarar på <em>"Hur starka är vi jämfört med andra?"</em>.`,
+            `<strong>Två olika frågor – välj referensram ovan:</strong> <em>Konjunktur-Z</em> jämför Linköping mot Linköpings egen historik (2010– för demografi/bostäder; BAS 2021– för arbetsmarknad) och svarar på <em>"Var i konjunkturen står vi?"</em>. <em>Benchmark-Z</em> jämför mot Sveriges 290 kommuner eller SKR B3 just nu och svarar på <em>"Hur starka är vi jämfört med andra?"</em>. Linköping tillhör kommungrupp SKR B3.`,
             `<strong>Varför vi visar Obalans / Spretighet (σ):</strong> Ett totalindex nära 0 kan antingen betyda lugn balans (alla pelare ≈ 0) eller kraftig obalans där starka jobb (+1,4 σ) och svagt byggande (−1,4 σ) tar ut varandra. Hög spretighet (&gt; 0,85 σ) är en direkt signal att titta på pelarprofilen i Diagram 2.`,
             `<strong>Varför Sysselsättningsgrad i stället för Arbetsplatskvot här:</strong> Linköpings arbetsplatskvot ligger nästan konstant kring 112 % – i en historisk Z-score skulle en ändring på 0,3 p.e. bli missvisande stor. Sysselsättningsgraden fångar konjunkturpulsen renare här, medan arbetsplatskvoten ingår i <em>Mest lika Linköping (Helhetsprofil)</em>, Flik 6C och Flik 8.`,
-            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort ovan för att ranka Sveriges 290 kommuner på totalindex, obalans eller enskilda pelare (med SKR B3-snabbval).`
+            `<strong>Klickbara KPI-kort:</strong> Klicka på valfritt KPI-kort nedan för att ranka Sveriges 290 kommuner på totalindex, obalans eller enskilda pelare (med SKR B3-snabbval).`
         ]);
 
     renderKpiCards([
@@ -8772,6 +8824,332 @@ function twinSimulate(initState, params, baseParams) {
     };
 }
 
+function twinCalcActualSnapshot(qIdx, allQ, popS, popIdxMap, houS, secS, dagRaw, secIdxMap) {
+    if (qIdx < 3 || qIdx >= allQ.length) return null;
+    const m3 = relQuarterEndMonths(allQ[qIdx]);
+    if (!m3 || !popIdxMap.has(m3[2])) return null;
+    const pEnd = popIdxMap.get(m3[2]);
+    if (pEnd < 11) return null;
+    const fm = popS.fm[pEnd];
+    if (fm === null || fm === undefined) return null;
+
+    let pab = 0, okH = true;
+    for (let k = qIdx - 3; k <= qIdx; k++) {
+        if (houS.pab_tot[k] === null || houS.pab_tot[k] === undefined) { okH = false; break; }
+        pab += houS.pab_tot[k];
+    }
+    if (!okH) return null;
+
+    let fn = 0;
+    for (let m = pEnd - 11; m <= pEnd; m++) fn += (popS.fn[m] || 0);
+
+    let dagSum = 0, nattSum = 0, okS = true;
+    for (let k = qIdx - 3; k <= qIdx; k++) {
+        const mk = relQuarterEndMonths(allQ[k]);
+        if (!mk || !secIdxMap.has(mk[0]) || !secIdxMap.has(mk[1]) || !secIdxMap.has(mk[2])) { okS = false; break; }
+        const dq = relQuarterMeanMonthly(dagRaw, secIdxMap, mk);
+        const nq = relQuarterMeanMonthly(secS.natt_tot, secIdxMap, mk);
+        if (dq === null || nq === null) { okS = false; break; }
+        dagSum += dq; nattSum += nq;
+    }
+    if (!okS || nattSum <= 0) return null;
+
+    let job = null;
+    if (qIdx >= 7) {
+        let dagPrev = 0, okP = true;
+        for (let k = qIdx - 7; k <= qIdx - 4; k++) {
+            const mk = relQuarterEndMonths(allQ[k]);
+            if (!mk || !secIdxMap.has(mk[0]) || !secIdxMap.has(mk[1]) || !secIdxMap.has(mk[2])) { okP = false; break; }
+            const dq = relQuarterMeanMonthly(dagRaw, secIdxMap, mk);
+            if (dq === null) { okP = false; break; }
+            dagPrev += dq;
+        }
+        if (okP) job = Math.round((dagSum - dagPrev) / 4.0);
+    }
+
+    return {
+        q: allQ[qIdx],
+        qIdx,
+        fm: Math.round(fm),
+        pab: Math.round(pab),
+        fn: Math.round(fn),
+        kvot: Number(((dagSum / nattSum) * 100.0).toFixed(1)),
+        job
+    };
+}
+
+const twinDrawerState = { open: false, tab: "pop" };
+
+function attachTwinKpiDrawer(ctx) {
+    const grid = document.getElementById("kpi-grid");
+    if (!grid) return;
+    const cards = Array.from(grid.children);
+    if (cards.length === 0) return;
+
+    if (typeof commonRankState !== "undefined" && commonRankState.viewKey !== "tab8_twin") {
+        twinDrawerState.open = false;
+        commonRankState.viewKey = "tab8_twin";
+    }
+
+    const {
+        initState, userParams, twinBaseParams, simBase, simUser,
+        latestQ, endQ, kvot0, diffFm, diffKvot, diffPend, presetLabel
+    } = ctx;
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const runSens = (patch) => {
+        const p = { ...userParams, ...patch };
+        p.pab  = clamp(Math.round(p.pab), 100, 3000);
+        p.ipb  = Number(clamp(p.ipb, 0.8, 2.6).toFixed(1));
+        p.lag  = clamp(Math.round(p.lag), 2, 8);
+        p.job  = clamp(Math.round(p.job), -1500, 4000);
+        p.fn   = clamp(Math.round(p.fn), -500, 1500);
+        p.pend = clamp(Math.round(p.pend), 5, 60);
+        return { p, s: twinSimulate(initState, p, twinBaseParams) };
+    };
+
+    const tabMeta = [
+        { key: "pop",  short: "Folkmängd & Ålder", title: "Folkmängd, komponenter & åldersgrupper" },
+        { key: "kvot", short: "Arbetsplatskvot",   title: "Arbetsplatskvot & arbetsmarknadsbalans" },
+        { key: "pend", short: "Nettopendling",     title: "Pendlingsventil & inpendlingskänslighet" },
+        { key: "bal",  short: "Bostäder & Balans", title: "Byggpipeline, ledtid & balanstal" }
+    ];
+
+    const netPend0     = Math.round(initState.dag0 - initState.natt0);
+    const dagEndUser   = Math.round(initState.dag0 + simUser.totJob);
+    const nattEndUser  = Math.round(dagEndUser - simUser.endNetPend);
+    const dagEndBase   = Math.round(initState.dag0 + simBase.totJob);
+    const nattEndBase  = Math.round(dagEndBase - simBase.endNetPend);
+    const nattDeltaUsr = Math.round(simUser.totJob - simUser.totPendDelta);
+
+    const tblStart = (headers) =>
+        `<table style="width:100%; border-collapse:collapse; font-size:0.86em;">` +
+        `<thead><tr style="border-bottom:1px solid #cbd5e1; color:#475569; text-align:left;">` +
+        headers.map((h, i) => `<th style="padding:4px 5px;${i > 0 ? " text-align:right;" : ""}">${h}</th>`).join("") +
+        `</tr></thead><tbody>`;
+
+    const tblRow = (cells, highlight) => {
+        const bg = highlight ? "background:#e0f2fe; font-weight:700;" : "";
+        return `<tr style="${bg} border-bottom:1px solid #e2e8f0;">` +
+            cells.map((c, i) => `<td style="padding:4px 5px;${i > 0 ? " text-align:right;" : ""}">${c}</td>`).join("") +
+            `</tr>`;
+    };
+
+    function buildContent(tabKey) {
+        if (tabKey === "pop") {
+            const leftHtml =
+                `<div style="font-weight:700; color:#0f766e; margin-bottom:5px;">📊 Folkökningens delar på 5 år (${latestQ} → ${endQ})</div>` +
+                tblStart(["Komponent", "Scenario", "Baslinje", "Skillnad"]) +
+                tblRow(["Startbefolkning (" + latestQ + ")", fInt(initState.fm0), fInt(initState.fm0), "0"], false) +
+                tblRow(["+ Födelseöverskott (5 år)", rel6cFmtIntSigned(simUser.totFn), rel6cFmtIntSigned(simBase.totFn), rel6cFmtIntSigned(simUser.totFn - simBase.totFn)], false) +
+                tblRow(["+ Nettoflyttning (5 år)", rel6cFmtIntSigned(simUser.totMig), rel6cFmtIntSigned(simBase.totMig), rel6cFmtIntSigned(simUser.totMig - simBase.totMig)], false) +
+                tblRow(["= Total folkökning (5 år)", rel6cFmtIntSigned(simUser.totFo), rel6cFmtIntSigned(simBase.totFo), rel6cFmtIntSigned(simUser.totFo - simBase.totFo)], false) +
+                tblRow(["Slutbefolkning (" + endQ + ")", fInt(simUser.endFm), fInt(simBase.endFm), rel6cFmtIntSigned(diffFm)], true) +
+                `</tbody></table>` +
+                `<div style="font-weight:700; color:#475569; margin:10px 0 5px 0;">🎯 Känslighetstest – vad driver folkmängden mest?</div>` +
+                tblStart(["Antagande (ceteris paribus)", "Folkmängd " + endQ, "Δ mot scen.", "Arb.kvot"]) +
+                [
+                    { lbl: "Byggtakt −200 bost./år", ...runSens({ pab: userParams.pab - 200 }) },
+                    { lbl: "Aktivt scenario", p: userParams, s: simUser, hl: true },
+                    { lbl: "Byggtakt +200 bost./år", ...runSens({ pab: userParams.pab + 200 }) },
+                    { lbl: "Boendetäthet +0,2 inv./bost.", ...runSens({ ipb: userParams.ipb + 0.2 }) },
+                    { lbl: "Födelseöverskott +150/år", ...runSens({ fn: userParams.fn + 150 }) }
+                ].map(r => tblRow([
+                    r.lbl,
+                    fInt(r.s.endFm),
+                    r.hl ? "–" : rel6cFmtIntSigned(r.s.endFm - simUser.endFm),
+                    fDec(r.s.endKvot, 1, false, " %")
+                ], r.hl)).join("") +
+                `</tbody></table>`;
+
+            const ageDefs = [
+                { k: "g0_5",   lbl: "0–5 år (Förskola)" },
+                { k: "g6_15",  lbl: "6–15 år (Grundskola)" },
+                { k: "g16_18", lbl: "16–18 år (Gymnasium)" },
+                { k: "g19_24", lbl: "19–24 år (Studenter/unga)" },
+                { k: "g25_44", lbl: "25–44 år (Familjebildande)" },
+                { k: "g45_64", lbl: "45–64 år (Etablerade)" },
+                { k: "g65_79", lbl: "65–79 år (Yngre pens.)" },
+                { k: "g80p",   lbl: "80+ år (Äldreomsorg)" }
+            ];
+            const rightHtml =
+                `<div style="font-weight:700; color:#0f766e; margin-bottom:5px;">👥 Åldersgrupper – 5-årsförändring (kohortmodell)</div>` +
+                tblStart(["Åldersgrupp", "Idag", "Δ Scenario", "Δ Baslinje"]) +
+                ageDefs.map(a => {
+                    const cur = Math.round((initState.ageCur && initState.ageCur[a.k]) || 0);
+                    const dU  = Math.round((simUser.ageDelta && simUser.ageDelta[a.k]) || 0);
+                    const dB  = Math.round((simBase.ageDelta && simBase.ageDelta[a.k]) || 0);
+                    return tblRow([a.lbl, fInt(cur), rel6cFmtIntSigned(dU), rel6cFmtIntSigned(dB)], a.k === "g80p");
+                }).join("") +
+                `</tbody></table>`;
+            return { leftHtml, rightHtml };
+        }
+
+        if (tabKey === "kvot") {
+            const farPerJobU = simUser.totJob > 100 ? fDec(simUser.totFar / simUser.totJob, 2) : "–";
+            const farPerJobB = simBase.totJob > 100 ? fDec(simBase.totFar / simBase.totJob, 2) : "–";
+            const leftHtml =
+                `<div style="font-weight:700; color:#0f766e; margin-bottom:5px;">💼 Arbetsmarknadsbalans (${latestQ} → ${endQ})</div>` +
+                tblStart(["Nyckeltal", "Idag", "Scenario " + endQ, "Baslinje " + endQ]) +
+                tblRow(["Dagbefolkning (jobb i Lkpg)", fInt(Math.round(initState.dag0)), fInt(dagEndUser), fInt(dagEndBase)], false) +
+                tblRow(["Nattbefolkning (boende syss.)", fInt(Math.round(initState.natt0)), fInt(nattEndUser), fInt(nattEndBase)], false) +
+                tblRow(["Arbetsplatskvot (Dag/Natt)", fDec(kvot0, 1, false, " %"), fDec(simUser.endKvot, 1, false, " %"), fDec(simBase.endKvot, 1, false, " %")], true) +
+                tblRow(["Jobbtillväxt (5 år totalt)", "–", rel6cFmtIntSigned(simUser.totJob), rel6cFmtIntSigned(simBase.totJob)], false) +
+                tblRow(["Nya bostäder per nytt jobb", "–", farPerJobU, farPerJobB], false) +
+                `</tbody></table>`;
+
+            const rightHtml =
+                `<div style="font-weight:700; color:#475569; margin-bottom:5px;">🎯 Känslighet – hur reagerar arbetsplatskvoten?</div>` +
+                tblStart(["Testfall", "Kvot " + endQ, "Δ mot idag", "Nettopendl."]) +
+                [
+                    { lbl: "Jobbtillväxt −400/år", ...runSens({ job: userParams.job - 400 }) },
+                    { lbl: "Aktivt scenario (" + rel6cFmtIntSigned(userParams.job) + " jobb/år)", p: userParams, s: simUser, hl: true },
+                    { lbl: "Jobbtillväxt +400/år", ...runSens({ job: userParams.job + 400 }) },
+                    { lbl: "Jobbtillväxt +800/år", ...runSens({ job: userParams.job + 800 }) },
+                    { lbl: "Oförändrade jobb men +300 bost./år", ...runSens({ pab: userParams.pab + 300 }) }
+                ].map(r => tblRow([
+                    r.lbl,
+                    fDec(r.s.endKvot, 1, false, " %"),
+                    fDec(r.s.endKvot - kvot0, 1, true, " p.e."),
+                    rel6cFmtIntSigned(r.s.endNetPend)
+                ], r.hl)).join("") +
+                `</tbody></table>`;
+            return { leftHtml, rightHtml };
+        }
+
+        if (tabKey === "pend") {
+            const leftHtml =
+                `<div style="font-weight:700; color:#0f766e; margin-bottom:5px;">🚆 Pendlingsventilen: ΔDag = ΔNatt + ΔNettopendling</div>` +
+                tblStart(["Delkomponent (5 år)", "Scenario", "Baslinje", "Skillnad"]) +
+                tblRow(["Nettopendling idag (" + latestQ + ")", rel6cFmtIntSigned(netPend0), rel6cFmtIntSigned(netPend0), "0"], false) +
+                tblRow(["Δ Dagbefolkning (nya jobb)", rel6cFmtIntSigned(simUser.totJob), rel6cFmtIntSigned(simBase.totJob), rel6cFmtIntSigned(simUser.totJob - simBase.totJob)], false) +
+                tblRow(["− Δ Nattbefolkning (boende syss.)", rel6cFmtIntSigned(nattDeltaUsr), rel6cFmtIntSigned(Math.round(simBase.totJob - simBase.totPendDelta)), rel6cFmtIntSigned(nattDeltaUsr - Math.round(simBase.totJob - simBase.totPendDelta))], false) +
+                tblRow(["= Δ Nettopendling (5 år)", rel6cFmtIntSigned(simUser.totPendDelta), rel6cFmtIntSigned(simBase.totPendDelta), rel6cFmtIntSigned(simUser.totPendDelta - simBase.totPendDelta)], false) +
+                tblRow(["Nettopendling " + endQ, rel6cFmtIntSigned(simUser.endNetPend), rel6cFmtIntSigned(simBase.endNetPend), rel6cFmtIntSigned(diffPend)], true) +
+                `</tbody></table>`;
+
+            const pendSteps = Array.from(new Set([10, 20, 30, 40, userParams.pend])).sort((a, b) => a - b);
+            const rightHtml =
+                `<div style="font-weight:700; color:#475569; margin-bottom:5px;">🎯 Känslighet – inpendlingsandel på nya jobb</div>` +
+                tblStart(["Inpendling på nya jobb", "Nettopendl. " + endQ, "Arb.kvot", "Folkmängd"]) +
+                pendSteps.map(pct => {
+                    const hl = (pct === userParams.pend);
+                    const s = hl ? simUser : runSens({ pend: pct }).s;
+                    return tblRow([
+                        pct + " %" + (hl ? " (valt reglage)" : ""),
+                        rel6cFmtIntSigned(s.endNetPend),
+                        fDec(s.endKvot, 1, false, " %"),
+                        fInt(s.endFm)
+                    ], hl);
+                }).join("") +
+                `</tbody></table>`;
+            return { leftHtml, rightHtml };
+        }
+
+        // tabKey === "bal"
+        const avgFoYr    = simUser.totFo / 5.0;
+        const avgFarYr   = simUser.totFar / 5.0;
+        const reqFar21   = avgFoYr > 0 ? `${fInt(Math.round(avgFoYr / 2.1))} bost./år` : "–";
+        const reqFar15   = avgFoYr > 0 ? `${fInt(Math.round(avgFoYr / 1.5))} bost./år` : "–";
+        const leftHtml =
+            `<div style="font-weight:700; color:#0f766e; margin-bottom:5px;">🏗️ Byggpipeline & balanstal (${latestQ} → ${endQ})</div>` +
+            tblStart(["Mått", "Scenario", "Baslinje"]) +
+            tblRow(["Påbörjade bostäder / år (reglage)", fInt(userParams.pab), fInt(twinBaseParams.pab)], false) +
+            tblRow(["Ledtid byggstart → färdigställande", userParams.lag + " kv.", twinBaseParams.lag + " kv."], false) +
+            tblRow(["Färdigställda totalt (5 år)", fInt(simUser.totFar) + " lgh", fInt(simBase.totFar) + " lgh"], true) +
+            tblRow(["Färdigställda i snitt / år", fInt(Math.round(avgFarYr)) + " lgh", fInt(Math.round(simBase.totFar / 5.0)) + " lgh"], false) +
+            tblRow(["Slutårets balanstal (inv./ny bost.)", simUser.endBal !== null ? fDec(simUser.endBal, 2) : "–", simBase.endBal !== null ? fDec(simBase.endBal, 2) : "–"], true) +
+            tblRow(["Riktmärke för 2,1 / 1,5 inv. per bost.", `${reqFar21} / ${reqFar15}`, "vid vald folkökning"], false) +
+            `</tbody></table>`;
+
+        const rightHtml =
+            `<div style="font-weight:700; color:#475569; margin-bottom:5px;">🎯 Känslighet – byggtakt & ledtid</div>` +
+            tblStart(["Testfall", "Färd. 5 år", "Balanstal", "Folkmängd"]) +
+            [
+                { lbl: "Påbörjade −300/år", ...runSens({ pab: userParams.pab - 300 }) },
+                { lbl: "Aktivt scenario (" + fInt(userParams.pab) + "/år, " + userParams.lag + " kv.)", p: userParams, s: simUser, hl: true },
+                { lbl: "Påbörjade +300/år", ...runSens({ pab: userParams.pab + 300 }) },
+                { lbl: "Kortare ledtid (" + clamp(userParams.lag - 2, 2, 8) + " kv.)", ...runSens({ lag: userParams.lag - 2 }) },
+                { lbl: "Längre ledtid (" + clamp(userParams.lag + 2, 2, 8) + " kv.)", ...runSens({ lag: userParams.lag + 2 }) }
+            ].map(r => tblRow([
+                r.lbl,
+                fInt(r.s.totFar),
+                r.s.endBal !== null ? fDec(r.s.endBal, 2) : "–",
+                fInt(r.s.endFm)
+            ], r.hl)).join("") +
+            `</tbody></table>`;
+        return { leftHtml, rightHtml };
+    }
+
+    function renderDrawer() {
+        let drawer = document.getElementById("rel-kpi-drawer");
+        if (!drawer) {
+            drawer = document.createElement("div");
+            drawer.id = "rel-kpi-drawer";
+            drawer.style.cssText =
+                "margin:10px 0 14px 0; padding:14px 16px; background:#f8fafc; border:1px solid #cbd5e1; " +
+                "border-left:4px solid #005596; border-radius:8px; font-size:0.9em;";
+            grid.insertAdjacentElement("afterend", drawer);
+        }
+
+        if (!twinDrawerState.open) {
+            drawer.style.display = "none";
+            return;
+        }
+        drawer.style.display = "block";
+        drawer.style.borderLeftColor = "#005596";
+
+        const activeTab = tabMeta.find(t => t.key === twinDrawerState.tab) || tabMeta[0];
+        const { leftHtml, rightHtml } = buildContent(activeTab.key);
+
+        drawer.innerHTML =
+            `<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">` +
+            `<div><strong style="color:#0f172a; font-size:1.02em;">🔬 Fördjupning & Känslighet – ${activeTab.title}</strong>` +
+            `<div style="font-size:0.84em; color:#475569;">Scenario: <strong>${presetLabel}</strong> (${latestQ} → ${endQ}) • Uppdateras live när du drar i reglagen ovan</div></div>` +
+            `<button type="button" id="btn-close-twin-drawer" style="padding:4px 10px; border:1px solid #cbd5e1; background:#ffffff; border-radius:5px; cursor:pointer; font-size:0.84em;">✕ Stäng</button></div>` +
+
+            `<div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center; margin-bottom:12px;">` +
+            `<span style="font-size:0.82em; color:#475569; font-weight:600;">Perspektiv:</span>` +
+            tabMeta.map(t =>
+                `<button type="button" class="proj-pill-btn ${t.key === activeTab.key ? "active" : ""}" data-twin-tab="${t.key}">${t.short}</button>`
+            ).join("") + `</div>` +
+
+            `<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:14px;">` +
+            `<div>${leftHtml}</div><div>${rightHtml}</div></div>`;
+
+        const closeBtn = document.getElementById("btn-close-twin-drawer");
+        if (closeBtn) closeBtn.addEventListener("click", () => { twinDrawerState.open = false; drawer.style.display = "none"; });
+        drawer.querySelectorAll("[data-twin-tab]").forEach(b => {
+            b.addEventListener("click", () => { twinDrawerState.tab = b.dataset.twinTab; renderDrawer(); });
+        });
+    }
+
+    const cardKeys = ["pop", "kvot", "pend", "bal"];
+    cards.forEach((card, idx) => {
+        const key = cardKeys[idx] || "pop";
+        card.style.cursor = "pointer";
+        card.title = "Klicka för att se scenarionedbrytning och live-känslighetstest";
+        if (!card.querySelector(".kpi-rank-hint")) {
+            const hint = document.createElement("div");
+            hint.className = "kpi-rank-hint";
+            hint.style.cssText = "font-size:0.72em; color:#0284c7; margin-top:4px; opacity:0.85;";
+            hint.textContent = "🔬 Klicka för nedbrytning & känslighet";
+            card.appendChild(hint);
+        }
+        card.onclick = () => {
+            if (twinDrawerState.open && twinDrawerState.tab === key) {
+                twinDrawerState.open = false;
+            } else {
+                twinDrawerState.open = true;
+                twinDrawerState.tab = key;
+            }
+            renderDrawer();
+        };
+    });
+
+    if (twinDrawerState.open) renderDrawer();
+}
+
 function renderDigitalTwin(compSpec, popIdx, ageIdx, secIdx, houIdx, basData, secData, basAgeLbl, secAgeLbl) {
     bindTwinControlsOnce();
 
@@ -8796,6 +9174,9 @@ function renderDigitalTwin(compSpec, popIdx, ageIdx, secIdx, houIdx, basData, se
         renderKpiCards([]);
         return;
     }
+
+    const tblRestore = document.getElementById("table-section");
+    if (tblRestore) tblRestore.style.display = "";
 
     // Bygg historiska R4/R12-serier för Linköping (senaste 16 kvartalen som historisk svans)
     const histLen = Math.min(16, nQ - 3);
@@ -8859,10 +9240,15 @@ function renderDigitalTwin(compSpec, popIdx, ageIdx, secIdx, houIdx, basData, se
     const pab0 = houS.pab_tot[nQ - 1] + houS.pab_tot[nQ - 2] + houS.pab_tot[nQ - 3] + houS.pab_tot[nQ - 4];
     const far0 = houS.far_tot[nQ - 1] + houS.far_tot[nQ - 2] + houS.far_tot[nQ - 3] + houS.far_tot[nQ - 4];
 
-    if (!dag0 || !natt0) {
-        document.getElementById("analysis-title").textContent = "8. Digital Tvilling – Saknar BAS-data för valt kvartal";
-        document.getElementById("analysis-body").innerHTML = `<p>Välj ett kvartal från <strong>2021K4</strong> eller senare under <em>⚙️ Fler tidsval</em>.</p>`;
+    if (!dag0 || !natt0 || basSpanQ < 4) {
+        document.getElementById("analysis-title").textContent =
+            `8. Demografisk Digital Tvilling – Kräver kvartal från 2021K4 (valt: ${latestQ})`;
+        document.getElementById("analysis-body").innerHTML =
+            `<p>Den digitala tvillingen kopplar samman befolkning och bostadsbyggande med arbetsmarknadsstatistik (BAS) för dag- och nattbefolkning. Eftersom BAS startar 2020 och modellen kräver minst åtta kvartal för att beräkna rullande arbetsplatskvot och årlig jobbtillväxt är <strong>2021K4</strong> tidigaste möjliga startpunkt.</p>` +
+            `<p>Välj ett kvartal från <strong>2021K4 eller senare</strong> under <em>⚙️ Fler tidsval</em> ovan (eller återgå till senaste tillgängliga kvartal) för att köra simuleringen.</p>`;
         renderKpiCards([]);
+        const tblEl = document.getElementById("table-section");
+        if (tblEl) tblEl.style.display = "none";
         return;
     }
 
@@ -8971,26 +9357,108 @@ function renderDigitalTwin(compSpec, popIdx, ageIdx, secIdx, houIdx, basData, se
         build_brake: "Byggbroms", housing_push: "Bostadsdriven tillväxt", custom: "Eget scenario"
     };
 
+    // Historisk tidpunkt: jämför baslinjen då mot senast tillgängliga kvartal + facit-test
+    let histComparePara = "";
+    try {
+        const allQ = DATA.hou.periods || [];
+        const curAllIdx = allQ.indexOf(latestQ);
+        const fSignedInt = (v) => (v > 0 ? "+" : (v < 0 ? "−" : "")) + fInt(Math.abs(Math.round(v)));
+
+        let latestAvailSnap = null;
+        let curSnap = null;
+        if (typeof twinCalcActualSnapshot === "function") {
+            curSnap = twinCalcActualSnapshot(curAllIdx, allQ, popS, popIdxMap, houS, secS, dagRaw, secIdxMap);
+            for (let qi = allQ.length - 1; qi >= 3; qi--) {
+                const snap = twinCalcActualSnapshot(qi, allQ, popS, popIdxMap, houS, secS, dagRaw, secIdxMap);
+                if (snap) { latestAvailSnap = snap; break; }
+            }
+        }
+
+        if (latestAvailSnap && curSnap && curAllIdx >= 0 && latestAvailSnap.qIdx > curAllIdx) {
+            const stepsToNow = latestAvailSnap.qIdx - curAllIdx;
+            const dPab  = latestAvailSnap.pab  - curSnap.pab;
+            const dFn   = latestAvailSnap.fn   - curSnap.fn;
+            const dKvot = latestAvailSnap.kvot - curSnap.kvot;
+
+            const jobCmpTxt = (curSnap.job !== null && latestAvailSnap.job !== null)
+                ? `, jobbtillväxt <strong>${fSignedInt(curSnap.job)}</strong> då mot <strong>${fSignedInt(latestAvailSnap.job)} jobb/år</strong> idag`
+                : "";
+
+            let facitTxt = "";
+            const sb = (typeof simBase !== "undefined" && simBase) ? simBase : null;
+            let predFmNow = null;
+            if (sb && stepsToNow >= 1 && stepsToNow <= 20) {
+                const fmSeries = Array.isArray(sb.fmArr) ? sb.fmArr
+                    : (Array.isArray(sb.fm) ? sb.fm
+                        : (Array.isArray(sb.pop) ? sb.pop
+                            : (Array.isArray(sb.fmQ) ? sb.fmQ : null)));
+                if (fmSeries) {
+                    const idx = fmSeries.length >= 21 ? stepsToNow : (stepsToNow - 1);
+                    if (idx >= 0 && idx < fmSeries.length) predFmNow = Math.round(fmSeries[idx]);
+                } else if (Array.isArray(sb.migYr) && Array.isArray(sb.fnYr) && stepsToNow <= sb.migYr.length) {
+                    let simDeltaPop = 0;
+                    for (let s = 0; s < stepsToNow; s++) {
+                        simDeltaPop += ((sb.migYr[s] || 0) + (sb.fnYr[s] || 0)) / 4.0;
+                    }
+                    predFmNow = Math.round(fm0 + simDeltaPop);
+                }
+            }
+
+            if (predFmNow !== null) {
+                const diffReal = latestAvailSnap.fm - predFmNow;
+                const fitVerdict = Math.abs(diffReal) <= 150
+                    ? `mycket nära utfallet (${fSignedInt(diffReal)} inv.)`
+                    : (diffReal > 0
+                        ? `<strong>${fInt(diffReal)} invånare högre</strong> än baslinjebanan från ${latestQ}`
+                        : `<strong>${fInt(Math.abs(diffReal))} invånare lägre</strong> än baslinjebanan från ${latestQ}`);
+                facitTxt =
+                    ` <strong>Facit-test (${stepsToNow} kv. senare vid ${latestAvailSnap.q}):</strong> ` +
+                    `Baslinjen från ${latestQ} pekade mot <strong>${fInt(predFmNow)} invånare</strong> vid ${latestAvailSnap.q}, ` +
+                    `medan det faktiska utfallet blev <strong>${fInt(latestAvailSnap.fm)} invånare</strong> (${fitVerdict}).`;
+            }
+
+            histComparePara =
+                `<p><strong>Jämförelse mot senast tillgängliga kvartal (${latestAvailSnap.q}):</strong> ` +
+                `Du simulerar nu utifrån det historiska nuläget vid <strong>${latestQ}</strong>. ` +
+                `Jämfört med <strong>${latestAvailSnap.q}</strong> låg baslinjens ingångsnivåer då på ` +
+                `<strong>${fInt(curSnap.pab)} påbörjade bostäder/år</strong> (idag ${fInt(latestAvailSnap.pab)}, ${fSignedInt(dPab)}), ` +
+                `<strong>${fSignedInt(curSnap.fn)} i födelseöverskott/år</strong> (idag ${fSignedInt(latestAvailSnap.fn)}, ${fSignedInt(dFn)})${jobCmpTxt} ` +
+                `och en arbetsplatskvot på <strong>${fDec(curSnap.kvot, 1, false, " %")}</strong> (idag ${fDec(latestAvailSnap.kvot, 1, false, " %")}, ${fDec(dKvot, 1, true)} p.e.).` +
+                `${facitTxt}</p>`;
+        }
+    } catch (err) {
+        console.warn("Digital tvilling – historisk jämförelse:", err);
+        histComparePara = "";
+    }
+
     document.getElementById("analysis-title").textContent =
         `8. Demografisk Digital Tvilling – Linköping ${latestQ} → ${endQ} (${presetNames[twinActivePreset]})`;
     document.getElementById("analysis-body").innerHTML =
-        `<p><strong>5-årsutfall (${latestQ} → ${endQ}):</strong> Med <strong>${fInt(userParams.pab)} påbörjade bostäder/år</strong> (ledtid ${userParams.lag} kv., ${fDec(userParams.ipb, 1)} inv./bostad), <strong>${rel6cFmtIntSigned(userParams.job)} lokala jobb/år</strong> och <strong>${rel6cFmtIntSigned(userParams.fn)} i födelseöverskott/år</strong> växer Linköping till <strong>${fInt(simUser.endFm)} invånare</strong> (${rel6cFmtIntSigned(simUser.totFo)} inv., varav ${rel6cFmtIntSigned(simUser.totMig)} nettoflyttning och ${rel6cFmtIntSigned(simUser.totFn)} födelseöverskott). ${vsBaseSentence}).</p>` +
-        `<p><strong>Systemeffekt på bostads- &amp; pendlingsbalansen:</strong> Scenariot ger ${stressVerdict}. Totalt färdigställs ca <strong>${fInt(simUser.totFar)} bostäder</strong> under 5-årsperioden och slutårets balanstal hamnar kring <strong>${simUser.endBal !== null ? fDec(simUser.endBal, 2) : "–"} invånare per ny bostad</strong> (mot riktvärdet ~2,1).</p>` +
+        `<p><strong>5-årsutfall (${latestQ} → ${endQ}):</strong> Med <strong>${fInt(userParams.pab)} påbörjade bostäder/år</strong> (ledtid ${userParams.lag} kv., ${fDec(userParams.ipb, 1)} inv./bostad), <strong>${rel6cFmtIntSigned(userParams.job)} lokala jobb/år</strong> och <strong>${rel6cFmtIntSigned(userParams.fn)} i födelseöverskott/år</strong> växer Linköping till <strong>${fInt(simUser.endFm)} invånare</strong> (${rel6cFmtIntSigned(simUser.totFo)} inv., varav ${rel6cFmtIntSigned(simUser.totMig)} nettoflyttning och ${rel6cFmtIntSigned(simUser.totFn)} födelseöverskott). ${vsBaseSentence})</p>` +
+        `<p><strong>Systemeffekt på bostads- &amp; pendlingsbalansen:</strong> Scenariot ger ${stressVerdict}. Totalt färdigställs ca <strong>${fInt(simUser.totFar)} bostäder</strong> under 5-årsperioden och slutårets balanstal hamnar kring <strong>${simUser.endBal !== null ? fDec(simUser.endBal, 2) : "–"} invånare per ny bostad</strong> (mot riktvärdet ~2,1 för befolkningstillskott utifrån; ett lägre tal fångar även intern omflyttning och hushållssplittring inom befintlig befolkning).</p>` +
         `<p><strong>Välfärdseffekt i åldersgrupperna (5 år):</strong> Förskole- och grundskoleåldrarna (0–15 år) förändras med <strong>${rel6cFmtIntSigned(schoolDelta)} barn</strong> (varav 0–5 år: ${rel6cFmtIntSigned(simUser.ageDelta.g0_5)}), unga vuxna/familjebildande 25–44 år med <strong>${rel6cFmtIntSigned(simUser.ageDelta.g25_44)}</strong>, studentåldrarna 19–24 år med <strong>${rel6cFmtIntSigned(simUser.ageDelta.g19_24)}</strong>, samt yngre pensionärer 65–79 år med <strong>${rel6cFmtIntSigned(simUser.ageDelta.g65_79)}</strong> och de äldsta <strong>80+ år</strong> med <strong>${rel6cFmtIntSigned(elderDelta)} personer</strong> – oberoende av byggtakt driver den befintliga åldersstrukturen en tydlig ökning i äldreomsorgsåldrarna.</p>` +
+        histComparePara +
         relGuideBoxHtml("Så fungerar Linköpings demografiska digitala tvilling (öppna antaganden)", [
             `<strong>Vad är en digital tvilling?</strong> En digital tvilling är en sammankopplad, datadriven spegelbild av ett verkligt system där man kan testa effekter innan de sker i verkligheten. Till skillnad från en fysisk 3D-stadskarta är detta en <em>demografisk och socioekonomisk</em> tvilling av Linköping för att synliggöra samband när förutsättningarna ändras.`,
-            `<strong>Scenariomotor, inte facit:</strong> Tvillingen är en transparent <em>"Vad händer om..."</em>-modell kalibrerad direkt mot Linköpings verkliga SCB-data vid ${latestQ}. Syftet är att testa känslighet och synliggöra flaskhalsar mellan bostäder, jobb, pendling och välfärdsbehov. Kom ihåg att det är en matematisk <em>framskrivning</em>, inte en <em>prognos</em>.`,
+            `<strong>Scenariomotor, inte facit:</strong> Tvillingen är en transparent <em>"Vad händer om..."</em>-modell kalibrerad direkt mot Linköpings verkliga SCB-data vid ${latestQ}. Syftet är att testa känslighet och synliggöra flaskhalsar mellan bostäder, jobb, pendling och välfärdsbehov. Kom ihåg att det är en <em>teknisk trendframskrivning</em>, inte en <em>prognos</em>.`,
             `<strong>Verklig byggpipeline med ledtid:</strong> De första <strong>${userParams.lag} kvartalen</strong> styrs färdigställda bostäder i hög grad av de bostadsstarter Linköping <em>redan</em> har påbörjat i historiken – precis som i verkligheten slår ett ändrat byggtempo igenom först efter ledtiden.`,
+            `<strong>Balanstal och riktvärdet ~2,1 invånare/ny bostad:</strong> Riktvärdet ~2,1 (genomsnittlig hushållsstorlek) anger hur många nya bostäder som behövs om nyproduktionen enbart ska svara mot ett <em>nettotillskott av befolkning utifrån</em> (inflyttnings- och födelseöverskott). Hamnar talet lägre behöver det inte betyda bostadsöverskott – det speglar ofta <em>intern omflyttning, hushållssplittring eller minskad trångboddhet</em> inom kommunens befintliga befolkning.`,
             `<strong>Återkoppling via pendlingsventilen:</strong> Ekvationen <em>ΔDagbefolkning = ΔNattbefolkning + ΔNettopendling</em> gäller alltid. Drar du upp jobbtillväxten utan att öka bostadsbyggandet växer inte boendebasen ikapp – då tar inpendlingen upp trycket och arbetsplatskvoten stiger. Bygger man kraftigt utan nya jobb sjunker arbetsplatskvoten.`,
-            `<strong>Åldersgrupperna:</strong> Baslinjen utgår från Linköpings verkliga 3-årstrend per åldersgrupp (så både universitetsstadens studentinflöde och åldrandet i 80+ finns med). Extra födelseöverskott läggs i huvudsak på 0–5 år, medan extra nettoflyttning fördelas efter en typisk universitetsstads flyttprofil (tyngdpunkt 19–24 år, yrkesverksamma i etableringsålder och yngre barnfamiljer).`
+            `<strong>Åldersgrupperna:</strong> Baslinjen utgår från en kohortframskrivning där Linköpings befintliga årskullar åldras fem år framåt (med dödlighet kalibrerad mot Linköpings faktiska dödstal och strukturell flyttomsättning för åldrarna under 65 år). Ändrar du reglaget för <em>Födelseöverskott</em> slår det i huvudsak igenom i 0–5 år. Ändrar du reglagen för <em>bostadsbyggande, boendetäthet, nya jobb eller inpendling</em> förändras nettoflyttningen i modellen – och den förändringen fördelas med tyngdpunkt på studenter/unga (19–24 år, 26 %), unga vuxna och familjebildande (25–44 år, 38 %) samt barn 0–15 år (18 %), och låg flyttbenägenhet bland 45–64 år (9 %).`
         ]);
-
+   
     renderKpiCards([
         { cls: "highlight-lkpg", title: `Folkmängd ${endQ} (Scenario)`, val: fInt(simUser.endFm), diff: simUser.totFo, sub: `5 år: ${rel6cFmtIntSigned(simUser.totFo)} inv. • Mot baslinje: ${rel6cFmtIntSigned(diffFm)}` },
         { cls: "highlight-comp", title: `Arbetsplatskvot ${endQ}`, val: fDec(simUser.endKvot, 1, false, " %"), diff: simUser.endKvot - kvot0, sub: `Idag: ${fDec(kvot0, 1, false, "%")} • Mot baslinje: ${fDec(diffKvot, 1, true)} p.e.` },
         { cls: "highlight-lan",  title: `Nettopendling ${endQ}`, val: `${rel6cFmtIntSigned(simUser.endNetPend)} pers`, diff: simUser.totPendDelta, sub: `5 år: ${rel6cFmtIntSigned(simUser.totPendDelta)} • Mot baslinje: ${rel6cFmtIntSigned(diffPend)}` },
         { cls: "highlight-rik",  title: `Balanstal ${endQ} & Nya bost.`, val: `${simUser.endBal !== null ? fDec(simUser.endBal, 2) : "–"} inv./bost.`, diff: simUser.endBal !== null ? (simUser.endBal - 2.1) : null, sub: `${fInt(simUser.totFar)} färdigställda på 5 år • Riktvärde ~2,1` }
     ]);
+
+        attachTwinKpiDrawer({
+        initState, userParams, twinBaseParams, simBase, simUser,
+        latestQ, endQ, kvot0, diffFm, diffKvot, diffPend,
+        presetLabel: presetNames[twinActivePreset] || "Eget scenario"
+    });
 
     // Diagram 1 toggles
     if (!["pop", "jobs", "bal"].includes(chartModes.twin_c1)) chartModes.twin_c1 = "pop";
@@ -9171,6 +9639,10 @@ function refreshDashboard() {
     const compSpec = getComparisonSpec();
     const horizon = document.getElementById("sel-horizon").value;
     const histLen = parseInt(document.getElementById("sel-history").value, 10);
+    const capHist2010 = (pArr, aIdx) => {
+        const f2010 = pArr.findIndex(p => Number(String(p).slice(0, 4)) >= 2010);
+        return f2010 > 0 ? Math.min(histLen, Math.max(1, aIdx - f2010 + 1)) : histLen;
+    };
     syncEmpAgeSelectorState();
     const { basData, secData, basAgeLbl, secAgeLbl } = getBasDatasetsForAge();
 
@@ -9224,10 +9696,10 @@ function refreshDashboard() {
 
     if (activeTab === "pop_dev") {
         setCanvasHeight(false, false);
-        renderPopDev(compSpec, horizon, histLen, popIdx, popLkpg, popComp, popLan, popRik);
+        renderPopDev(compSpec, horizon, capHist2010(DATA.pop.periods, popIdx), popIdx, popLkpg, popComp, popLan, popRik);
     } else if (activeTab === "pop_comp") {
         setCanvasHeight(false, false);
-        renderPopComp(compSpec, horizon, histLen, popIdx, popLkpg, popComp, popLan, popRik);
+        renderPopComp(compSpec, horizon, capHist2010(DATA.pop.periods, popIdx), popIdx, popLkpg, popComp, popLan, popRik);
     } else if (activeTab === "pop_age") {
         const ageView = document.getElementById("sel-age-view").value;
         setCanvasHeight(ageView === "ALL" && chartModes.pop_age_all_c1 !== "trend_idx", ageView === "ALL");
@@ -9246,7 +9718,7 @@ function refreshDashboard() {
         }
     } else if (activeTab === "hou_q") {
         setCanvasHeight(false, false);
-        renderHouQ(compSpec, horizon, histLen, houIdx, houLkpg, houComp, houLan, houRik, popLkpg, popComp, popLan, popRik);
+        renderHouQ(compSpec, horizon, capHist2010(DATA.hou.periods, houIdx), houIdx, houLkpg, houComp, houLan, houRik, popLkpg, popComp, popLan, popRik);
     } else if (activeTab === "rel_analysis") {
         setCanvasHeight(false, false);
         renderRelAnalysis(compSpec, horizon, popIdx, secIdx, houIdx, secData, secAgeLbl, popLkpg, popComp, popLan, popRik, houLkpg, houComp, houLan, houRik, secLkpg, secComp, secLan, secRik);
@@ -9311,10 +9783,10 @@ function updateWarningsAndFooter(compSpec, popComp, ageComp, secComp, sniComp, p
 
     document.getElementById("method-footer-body").innerHTML = `
         <ul>
-            <li><strong>Befolkning & komponenter (${popFirst}–${popLast}):</strong> SCB PxWebApi v2, sammanslagning av <code>TAB1625</code> (t.o.m. 2024M12) och <code>TAB6473</code> (fr.o.m. 2025M01). Vid summering av flera kommuner inkluderar bruttoströmmarna (inrikes in- och utflyttningar) flyttningar mellan kommunerna i gruppen; i <em>inrikes flyttningsnetto</em> tar dessa ut varandra.</li>
-            <li><strong>Folkmängd per åldersgrupp (${ageFirst}–${ageLast}):</strong> SCB PxWebApi v2, sammanslagning av <code>TAB5444</code> (t.o.m. 2024M12) och <code>TAB6471</code> (fr.o.m. 2025M01). <em>Obs:</em> I SCB:s månadsstatistik avser ålder den ålder personen uppnår under kalenderåret (årskullar skiftar i januari, M01).</li>
-            <li><strong>Sysselsättning – BAS (${DATA.bas.periods[0]}–${basLast}):</strong> Arbetsmarknadsstatus från <code>TAB6260</code> (${basAgeLbl}), dagbefolkning & sektor från <code>TAB2597</code> (${secAgeLbl}, t.o.m. ${secLast}) samt näringsgren SNI 2007 från <code>TAB3784</code> (${DATA.sni_age_label}, t.o.m. ${sniLast}). BAS månadsdata är ej säsongsrensad; fr.o.m. 2024 har SCB justerat företagarklassificeringen.</li>
-            <li><strong>Bostadsbyggande (${houFirst}–${houLast}):</strong> Påbörjade och färdigställda lägenheter i nybyggda hus per kvartal från <code>TAB4572</code> (preliminära uppgifter för de senaste kvartalen kan revideras).</li>
+            <li><strong>Befolkning & komponenter (${popFirst}–${popLast}):</strong> SCB PxWebApi v2. Sammanslagning av <code>TAB1625</code> (t.o.m. 2024M12) och <code>TAB6473</code> (fr.o.m. 2025M01). Vid summering av flera kommuner inkluderar bruttoströmmarna (inrikes in- och utflyttningar) flyttningar mellan kommunerna i gruppen; i <em>inrikes flyttningsnetto</em> tar dessa ut varandra.</li>
+            <li><strong>Folkmängd per åldersgrupp (${ageFirst}–${ageLast}):</strong> SCB PxWebApi v2. Sammanslagning av <code>TAB5444</code> (t.o.m. 2024M12) och <code>TAB6471</code> (fr.o.m. 2025M01). <em>Obs:</em> I SCB:s månadsstatistik avser ålder den ålder personen uppnår under kalenderåret (årskullar skiftar i januari, M01).</li>
+            <li><strong>Sysselsättning – BAS (${DATA.bas.periods[0]}–${basLast}):</strong> SCB PxWebApi v2. Arbetsmarknadsstatus från <code>TAB6260</code> (${basAgeLbl}), dagbefolkning & sektor från <code>TAB2597</code> (${secAgeLbl}, t.o.m. ${secLast}) samt näringsgren SNI 2007 från <code>TAB3784</code> (${DATA.sni_age_label}, t.o.m. ${sniLast}). BAS månadsdata är ej säsongsrensad; fr.o.m. 2024 har SCB justerat företagarklassificeringen.</li>
+            <li><strong>Bostadsbyggande (${houFirst}–${houLast}):</strong> SCB PxWebApi v2. Påbörjade och färdigställda lägenheter i nybyggda hus per kvartal från <code>TAB4572</code> (preliminära uppgifter för de senaste kvartalen kan revideras).</li>
             <li><strong>Metodregel vid kommungrupper (Sysselsättning):</strong> För grupperade kommuner summeras uteslutande antalsuppgifter (antal sysselsatta och befolkning). Sysselsättningsgrad (%), arbetsplatskvot (%) samt sektor- och näringsgrensandelar (%) summeras aldrig över kommuner utan beräknas alltid ur de summerade personantalen.</li>
             <li><strong>Röjandeskydd – CKM (fr.o.m. 2025) & störningsmetod i BAS:</strong> Fr.o.m. <code>2025M01</code> tillämpar SCB <em>Cell Key Method (CKM)</em> i månadsstatistiken för befolkning och ålder, samt störningsmetod i BAS. Enskilda celler justeras med små belopp, varför summan av flera kommuner eller ålders-/delklasser kan avvika med enstaka personer från SCB:s direktredovisade totaler.${countyDiffHtml}</li>
             ${suppressedNote}
@@ -9736,6 +10208,31 @@ function renderPopDev(compSpec, horizon, histLen, activeIdx, lkpg, comp, lan, ri
         { cls: "highlight-lan",  title: `Östergötlands län`, val: fInt(stLan.nowVal), diff: stLan.diff, sub: `${fInt(stLan.diff, true)} pers (${fDec(stLan.pct, 2, true, " %")})` },
         { cls: "highlight-rik",  title: `Hela riket`, val: fInt(stRik.nowVal), diff: stRik.diff, sub: `${fInt(stRik.diff, true)} pers (${fDec(stRik.pct, 2, true, " %")})` },
     ]);
+    attachCommonKpiRanking({
+        viewKey: "tab1_pop",
+        title: `Befolkningsutveckling – ${humanPeriod(pNow)}`,
+        subtitle: `Jämförelsehorisont: ${horizonLabelText(horizon, false, pBase)}`,
+        defaultSort: "pct",
+        cardSortKeys: ["pct", "pct", "diff", "nowVal"],
+        compLabel: proseRegionName(compSpec.label),
+        compVals: { pct: stC.pct, diff: stC.diff, nowVal: stC.nowVal },
+        metrics: [
+            { key: "pct",    label: "Befolkningsförändring (%)", short: "Förändring %", fmt: v => fDec(v, 2, true, " %") },
+            { key: "diff",   label: "Befolkningsförändring (antal)", short: "Förändring antal", fmt: v => fInt(v, true) },
+            { key: "nowVal", label: "Folkmängd", short: "Folkmängd", fmt: v => fInt(v) }
+        ],
+        buildRows: () => {
+            const skrMap = DATA.skr_groups || {};
+            return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && DATA.pop.series[c]).map(code => {
+                const st = calcPopStats(DATA.pop.series[code]);
+                return {
+                    code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                    pop: st.nowVal || getLatestMuniPop(code),
+                    vals: { pct: st.pct, diff: st.diff, nowVal: st.nowVal }
+                };
+            });
+        }
+    });
 
     const startIdx = Math.max(0, activeIdx - histLen + 1);
     const sliceP = periods.slice(startIdx, activeIdx + 1);
@@ -12314,6 +12811,54 @@ function renderAgeSmallMultiples(compSpec, horizon, activeIdx, baseIdx, startIdx
             ]);
         }
     }
+    attachCommonKpiRanking({
+        viewKey: "tab3_age_sm",
+        title: `Åldersstruktur & försörjningskvot – ${humanPeriod(pNow)}`,
+        subtitle: `Alla 290 kommuner vid ${humanPeriod(pNow)}`,
+        noticeHtml: `<div style="color:#dc2626; margin-top:3px;"><strong>OBS!</strong> Välj sortering i tabellen med knapparna nedan.</div>`,
+        defaultSort: isRatio ? "ratio" : "sh65p",
+        cardSortKeys: isRatio
+            ? ["ratio", "yng", "ald", "sh2064"]
+            : (isSelected ? ["sh65p", "sh019", "ratio", "sh2064"] : ["sh019", "sh2064", "sh65p", "ratio"]),
+        metrics: [
+            { key: "ratio",  label: "Total försörjningskvot", short: "Förs.kvot", fmt: v => fDec(v, 2) },
+            { key: "yng",    label: "Yngrekvot (0–19 / 20–64)", short: "Yngrekvot", fmt: v => fDec(v, 2) },
+            { key: "ald",    label: "Äldrekvot (65+ / 20–64)",  short: "Äldrekvot", fmt: v => fDec(v, 2) },
+            { key: "sh019",  label: "Andel 0–19 år (%)",  short: "0–19 år",  fmt: v => fDec(v, 1, false, " %") },
+            { key: "sh2064", label: "Andel 20–64 år (%)", short: "20–64 år", fmt: v => fDec(v, 1, false, " %") },
+            { key: "sh65p",  label: "Andel 65+ år (%)",   short: "65+ år",   fmt: v => fDec(v, 1, false, " %") }
+        ],
+        columns: [
+            { key: "ratio",  short: "Kvot",    fmt: v => fDec(v, 2) },
+            { key: "ald",    short: "Äldrekv.",fmt: v => fDec(v, 2) },
+            { key: "sh019",  short: "0–19 %",  fmt: v => fDec(v, 1, false, " %") },
+            { key: "sh2064", short: "20–64 %", fmt: v => fDec(v, 1, false, " %") },
+            { key: "sh65p",  short: "65+ %",   fmt: v => fDec(v, 1, false, " %") }
+        ],
+        buildRows: () => {
+            const skrMap = DATA.skr_groups || {};
+            const sumK = (s, ks) => ks.reduce((a, k) => a + ((s[k] && s[k][activeIdx]) ? s[k][activeIdx] : 0), 0);
+            return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && DATA.age && DATA.age.series[c]).map(code => {
+                const s = DATA.age.series[code];
+                const tot = s.age_tot ? s.age_tot[activeIdx] : null;
+                if (!tot || tot <= 0) return null;
+                const n019  = sumK(s, ["a0_5", "a6_15", "a16_18", "a19"]);
+                const n2064 = sumK(s, ["a20_24", "a25_29", "a30_44", "a45_64"]);
+                const n65p  = sumK(s, ["a65_79", "a80p"]);
+                return {
+                    code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–", pop: tot,
+                    vals: {
+                        ratio:  n2064 > 0 ? (n019 + n65p) / n2064 : null,
+                        yng:    n2064 > 0 ? n019 / n2064 : null,
+                        ald:    n2064 > 0 ? n65p / n2064 : null,
+                        sh019:  (n019 / tot) * 100.0,
+                        sh2064: (n2064 / tot) * 100.0,
+                        sh65p:  (n65p / tot) * 100.0
+                    }
+                };
+            }).filter(Boolean);
+        }
+    });
 
     sortSmallMultiplesCards(cardsData, sortMode);
 
@@ -12641,6 +13186,51 @@ function renderPopAge(compSpec, horizon, histLen, activeIdx, ageL, ageC, ageLan,
             { cls: "highlight-lkpg", title: `20–64 år (Arbetsför ålder)`, val: fInt(kpi2064.nowVal), diff: kpi2064.diff, sub: `${fInt(kpi2064.diff, true)} pers (${fDec(kpi2064.pct, 2, true, " %")}) | Andel: ${fDec(kpi2064.shareNow, 1, false, " %")}` },
             { cls: "highlight-lkpg", title: `65+ år (varav 80+: ${fInt(kpi80p.nowVal)})`, val: fInt(kpi65p.nowVal), diff: kpi65p.diff, sub: `${fInt(kpi65p.diff, true)} pers (${fDec(kpi65p.pct, 2, true, " %")}) | Andel: ${fDec(kpi65p.shareNow, 1, false, " %")}` }
         ]);
+        attachCommonKpiRanking({
+            viewKey: "tab3_age_all",
+            title: `Åldersstruktur & utveckling – ${humanPeriod(pNow)}`,
+            subtitle: `Andelar av folkmängden samt förändring (${horizonLabelText(horizon, false, pBase)})`,
+            defaultSort: "totPct",
+            cardSortKeys: ["totPct", "sh019", "sh2064", "sh65p"],
+            compLabel: proseRegionName(compSpec.label),
+            compVals: {
+                totPct: totC.pct,
+                sh019:  calcGroupStats(ageC, ["a0_5", "a6_15", "a16_18", "a19"]).shareNow,
+                sh2064: calcGroupStats(ageC, ["a20_24", "a25_29", "a30_44", "a45_64"]).shareNow,
+                sh65p:  calcGroupStats(ageC, ["a65_79", "a80p"]).shareNow,
+                sh80p:  calcGroupStats(ageC, ["a80p"]).shareNow
+            },
+            metrics: [
+                { key: "totPct", label: "Total befolkningsförändring (%)", short: "Totalt %",  fmt: v => fDec(v, 2, true, " %") },
+                { key: "sh019",  label: "Andel 0–19 år (%)",               short: "0–19 år",   fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh2064", label: "Andel 20–64 år (%)",              short: "20–64 år",  fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh65p",  label: "Andel 65+ år (%)",                short: "65+ år",    fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh80p",  label: "Andel 80+ år (%)",                short: "80+ år",    fmt: v => fDec(v, 1, false, " %") }
+            ],
+            columns: [
+                { key: "totPct", short: "Utv. %",  fmt: v => fDec(v, 2, true, " %") },
+                { key: "sh019",  short: "0–19 %",  fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh2064", short: "20–64 %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh65p",  short: "65+ %",   fmt: v => fDec(v, 1, false, " %") },
+                { key: "sh80p",  short: "80+ %",   fmt: v => fDec(v, 1, false, " %") }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && DATA.age && DATA.age.series[c]).map(code => {
+                    const s = DATA.age.series[code];
+                    const t = calcGroupStats(s, ["age_tot"]);
+                    const g019  = calcGroupStats(s, ["a0_5", "a6_15", "a16_18", "a19"]);
+                    const g2064 = calcGroupStats(s, ["a20_24", "a25_29", "a30_44", "a45_64"]);
+                    const g65p  = calcGroupStats(s, ["a65_79", "a80p"]);
+                    const g80p  = calcGroupStats(s, ["a80p"]);
+                    return {
+                        code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                        pop: t.nowVal || getLatestMuniPop(code),
+                        vals: { totPct: t.pct, sh019: g019.shareNow, sh2064: g2064.shareNow, sh65p: g65p.shareNow, sh80p: g80p.shareNow }
+                    };
+                });
+            }
+        });
 
         const m1 = chartModes.pop_age_all_c1;
         if (m1 === "trend_idx") {
@@ -12833,6 +13423,55 @@ function renderPopAge(compSpec, horizon, histLen, activeIdx, ageL, ageC, ageLan,
             { cls: "highlight-comp", title: `Försörjningskvot ${compProse}`, val: fDec(rC.nowTot, 2), diff: null, sub: `Yngrekvot: ${fDec(rC.nowYng, 2)} | Äldrekvot: ${fDec(rC.nowAld, 2)}` },
             { cls: "highlight-lan",  title: `Försörjningskvot Län & Rike`, val: fDec(rLan.nowTot, 2), diff: null, sub: `Östergötlands län (Hela riket: ${fDec(rRik.nowTot, 2)})` }
         ]);
+        attachCommonKpiRanking({
+            viewKey: "tab3_ratio",
+            title: `Demografisk försörjningskvot – ${humanPeriod(pNow)}`,
+            subtitle: `Personer 0–19 och 65+ år dividerat med 20–64 år • Förändring: ${horizonLabelText(horizon, false, pBase)}`,
+            defaultSort: "ratio",
+            cardSortKeys: ["ratio", "ald", "yng", "diffTot"],
+            compLabel: compProse,
+            compVals: { ratio: rC.nowTot, yng: rC.nowYng, ald: rC.nowAld, diffTot: rC.diffTot },
+            metrics: [
+                { key: "ratio",   label: "Total försörjningskvot",        short: "Förs.kvot",  fmt: v => fDec(v, 2) },
+                { key: "yng",     label: "Yngrekvot (0–19 / 20–64)",      short: "Yngrekvot",  fmt: v => fDec(v, 2) },
+                { key: "ald",     label: "Äldrekvot (65+ / 20–64)",       short: "Äldrekvot",  fmt: v => fDec(v, 2) },
+                { key: "diffTot", label: "Förändring i försörjningskvot", short: "Förändring", fmt: v => fDec(v, 2, true) }
+            ],
+            columns: [
+                { key: "ratio",   short: "Kvot",    fmt: v => fDec(v, 2) },
+                { key: "yng",     short: "Yngre",   fmt: v => fDec(v, 2) },
+                { key: "ald",     short: "Äldre",   fmt: v => fDec(v, 2) },
+                { key: "diffTot", short: "Förändr.",fmt: v => fDec(v, 2, true) }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const sumAt = (s, ks, idx) => ks.reduce((a, k) => a + ((s[k] && s[k][idx] !== null && s[k][idx] !== undefined) ? s[k][idx] : 0), 0);
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && DATA.age && DATA.age.series[c]).map(code => {
+                    const s = DATA.age.series[code];
+                    const totNow = s.age_tot ? s.age_tot[activeIdx] : null;
+                    const n019   = sumAt(s, ["a0_5", "a6_15", "a16_18", "a19"], activeIdx);
+                    const n2064  = sumAt(s, ["a20_24", "a25_29", "a30_44", "a45_64"], activeIdx);
+                    const n65p   = sumAt(s, ["a65_79", "a80p"], activeIdx);
+                    if (!n2064 || n2064 <= 0) return null;
+
+                    const ratio = (n019 + n65p) / n2064;
+                    const yng   = n019 / n2064;
+                    const ald   = n65p / n2064;
+                    let diffTot = null;
+                    if (typeof baseIdx !== "undefined" && baseIdx >= 0) {
+                        const b019  = sumAt(s, ["a0_5", "a6_15", "a16_18", "a19"], baseIdx);
+                        const b2064 = sumAt(s, ["a20_24", "a25_29", "a30_44", "a45_64"], baseIdx);
+                        const b65p  = sumAt(s, ["a65_79", "a80p"], baseIdx);
+                        if (b2064 > 0) diffTot = ratio - ((b019 + b65p) / b2064);
+                    }
+                    return {
+                        code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                        pop: totNow || getLatestMuniPop(code),
+                        vals: { ratio, yng, ald, diffTot }
+                    };
+                }).filter(Boolean);
+            }
+        });
 
         const m1 = chartModes.pop_age_ratio_c1;
         const propKey = (m1 === "old") ? "aldR" : (m1 === "young" ? "yngR" : "totR");
@@ -12958,6 +13597,8 @@ function renderPopAge(compSpec, horizon, histLen, activeIdx, ageL, ageC, ageLan,
             document.getElementById("analysis-body").innerHTML =
                 `<p>Ingen åldersgrupp är för närvarande vald. Kryssa i en eller flera åldersgrupper (eller fäll ut <strong>Delgrupper</strong> under 0–5 år, 6–15 år eller 80+ år) i panelen ovan för att visa diagram och tabell.</p>`;
             renderKpiCards([]);
+            const dEmpty = document.getElementById("rel-kpi-drawer");
+            if (dEmpty) dEmpty.style.display = "none";
             document.getElementById("chart1-title").textContent = "Ingen åldersgrupp vald";
             document.getElementById("chart1-sub").textContent = "Kryssa i minst en åldersgrupp ovan";
             document.getElementById("chart2-title").textContent = "Ingen åldersgrupp vald";
@@ -12998,6 +13639,65 @@ function renderPopAge(compSpec, horizon, histLen, activeIdx, ageL, ageC, ageLan,
             { cls: "highlight-lan",  title: `Östergötlands län`, val: fInt(stLan.nowVal), diff: stLan.diff, sub: `${fInt(stLan.diff, true)} pers (${fDec(stLan.pct, 2, true, " %")}) | Andel: ${fDec(stLan.shareNow, 1, false, " %")}` },
             { cls: "highlight-rik",  title: `Hela riket`, val: fInt(stRik.nowVal), diff: stRik.diff, sub: `${fInt(stRik.diff, true)} pers (${fDec(stRik.pct, 2, true, " %")}) | Andel: ${fDec(stRik.shareNow, 1, false, " %")}` }
         ]);
+
+        attachCommonKpiRanking({
+            viewKey: "tab3_age_grp",
+            title: `${grpLabel} – ${humanPeriod(pNow)}`,
+            subtitle: `Alla 290 kommuner • ${horizonLabelText(horizon, false, pBase)}`,
+            defaultSort: stL.diff !== null ? "pct" : "share",
+            cardSortKeys: ["pct", "share", "diffSharePe", "nowVal"],
+            compLabel: compSpec.label,
+            compVals: {
+                pct: stC.pct,
+                share: stC.shareNow,
+                diffSharePe: stC.diffSharePe,
+                diff: stC.diff,
+                nowVal: stC.nowVal
+            },
+            metrics: [
+                { key: "pct",         label: "Förändring (%)",            short: "Förändr. %", fmt: v => fDec(v, 2, true, " %") },
+                { key: "share",       label: "Andel av folkmängden (%)",  short: "Andel %",    fmt: v => fDec(v, 1, false, " %") },
+                { key: "diffSharePe", label: "Andelsförändring (p.e.)",   short: "Andel +/−",  fmt: v => fDec(v, 2, true, " p.e.") },
+                { key: "diff",        label: "Förändring (antal pers.)",  short: "Antal +/−",  fmt: v => fInt(v, true) },
+                { key: "nowVal",      label: "Antal invånare",            short: "Antal",      fmt: v => fInt(v) }
+            ],
+            columns: [
+                { key: "nowVal",      short: "Antal",     fmt: v => fInt(v) },
+                { key: "diff",        short: "Antal +/−", fmt: v => fInt(v, true) },
+                { key: "pct",         short: "Förändr.",  fmt: v => fDec(v, 2, true, " %") },
+                { key: "share",       short: "Andel %",   fmt: v => fDec(v, 1, false, " %") },
+                { key: "diffSharePe", short: "Andel +/−", fmt: v => fDec(v, 2, true, " p.e.") }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const bIdx = pBase ? periods.indexOf(pBase) : -1;
+                const sumAt = (s, idx) => keysArr.reduce((acc, k) => acc + ((s[k] && s[k][idx] !== null && s[k][idx] !== undefined) ? s[k][idx] : 0), 0);
+                return Object.keys(DATA.municipalities || {})
+                    .filter(c => c.length === 4 && DATA.age && DATA.age.series[c])
+                    .map(code => {
+                        const s = DATA.age.series[code];
+                        const totNow = s.age_tot ? s.age_tot[activeIdx] : null;
+                        if (!totNow || totNow <= 0) return null;
+                        const nowVal = sumAt(s, activeIdx);
+                        const share = (nowVal / totNow) * 100.0;
+                        let diff = null, pct = null, diffSharePe = null;
+                        if (bIdx >= 0 && s.age_tot && s.age_tot[bIdx] > 0) {
+                            const baseVal = sumAt(s, bIdx);
+                            diff = nowVal - baseVal;
+                            pct = baseVal > 0 ? (diff / baseVal) * 100.0 : null;
+                            diffSharePe = share - ((baseVal / s.age_tot[bIdx]) * 100.0);
+                        }
+                        return {
+                            code,
+                            name: getRegionDisplayName(code),
+                            skrCode: skrMap[code] || "–",
+                            pop: totNow,
+                            vals: { pct, share, diffSharePe, diff, nowVal }
+                        };
+                    })
+                    .filter(Boolean);
+            }
+        });
 
         const isCount = (chartModes.pop_age_grp_c1 === "count");
         const grpLabels = isSameMo ? moMeta.labels : sliceP;
@@ -13595,6 +14295,41 @@ function renderEmpStatusDag(compSpec, horizon, histLen, activeIdx, basData, secD
         { cls: "highlight-lkpg", title: `Inpendlingsöverskott (Dag − Natt)${tipIcon("Arbetsplatskvot över 100 % betyder att kommunen har fler arbetstillfällen än boende sysselsatta.")}`, val: fInt(stL.nettoNow, true), diff: stL.nettoNow, sub: `Arbetsplatskvot Linköping: ${fDec(stL.kvotNow, 1, false, " %")}` },
         { cls: "highlight-comp", title: `Dagbefolkning ${compProse}`, val: fInt(stC.dagNow), diff: stC.diffDag, sub: `${fInt(stC.diffDag, true)} pers (${fDec(stC.pctDag, 2, true, " %")}) | Kvot: ${fDec(stC.kvotNow, 1, false, " %")}` },
     ]);
+    attachCommonKpiRanking({
+        viewKey: "tab4_dagnatt",
+        title: `Sysselsättning & pendling (${secAgeLbl}) – ${humanPeriod(pNow)}`,
+        subtitle: `Dagbefolkning, sysselsättningsgrad (${basAgeLbl}) och arbetsplatskvot`,
+        defaultSort: "kvot",
+        cardSortKeys: ["pctDag", "grad", "kvot", "dagNow"],
+        compLabel: compProse,
+        compVals: { pctDag: stC.pctDag, grad: stC.gradNow, kvot: stC.kvotNow, netto: stC.nettoNow, dagNow: stC.dagNow },
+        metrics: [
+            { key: "kvot",   label: "Arbetsplatskvot (Dag/Natt %)", short: "Arb.kvot %", fmt: v => fDec(v, 1, false, " %") },
+            { key: "grad",   label: `Sysselsättningsgrad (${basAgeLbl})`, short: "Syss.grad %", fmt: v => fDec(v, 1, false, " %") },
+            { key: "pctDag", label: "Jobbtillväxt dagbefolkning (%)", short: "Jobbutv. %", fmt: v => fDec(v, 2, true, " %") },
+            { key: "netto",  label: "Inpendlingsöverskott (Dag − Natt)", short: "Nettopendl.", fmt: v => fInt(v, true) },
+            { key: "dagNow", label: "Dagbefolkning (antal)", short: "Dagbef.", fmt: v => fInt(v) }
+        ],
+        columns: [
+            { key: "kvot",   short: "Kvot %",  fmt: v => fDec(v, 1, false, " %") },
+            { key: "grad",   short: "Grad %",  fmt: v => fDec(v, 1, false, " %") },
+            { key: "pctDag", short: "Utv. %",  fmt: v => fDec(v, 2, true, " %") },
+            { key: "netto",  short: "Netto",   fmt: v => fInt(v, true) }
+        ],
+        buildRows: () => {
+            const skrMap = DATA.skr_groups || {};
+            const secMap = (typeof secData !== "undefined" && secData && secData.series) ? secData.series : {};
+            const basMap = (typeof basData !== "undefined" && basData && basData.series) ? basData.series : {};
+            return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && secMap[c] && basMap[c]).map(code => {
+                const st = calcDagNatt(secMap[code], basMap[code]);
+                return {
+                    code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                    pop: getLatestMuniPop(code),
+                    vals: { kvot: st.kvotNow, grad: st.gradNow, pctDag: st.pctDag, netto: st.nettoNow, dagNow: st.dagNow }
+                };
+            });
+        }
+    });
 
     const startIdx = Math.max(0, activeIdx - histLen + 1);
     const sliceP = periods.slice(startIdx, activeIdx + 1);
@@ -14290,6 +15025,50 @@ function renderEmpSmallMultiples(compSpec, horizon, activeIdx, baseIdx, startIdx
         ]);
     }
 
+    attachCommonKpiRanking({
+            viewKey: "tab4_sm",
+            title: `Sysselsättning per sektor & pendling (${secAgeLbl}) – ${humanPeriod(pNow)}`,
+            subtitle: `Alla 290 kommuner vid ${humanPeriod(pNow)}`,
+            noticeHtml: `<div style="color:#dc2626; margin-top:3px;"><strong>OBS!</strong> Välj sortering i tabellen med knapparna nedan.</div>`,
+            defaultSort: "kvot",
+            cardSortKeys: ["pctDag", "privShare", "offShare", "kvot"],
+            metrics: [
+                { key: "kvot",      label: "Arbetsplatskvot (%)",    short: "Arb.kvot %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "pctDag",    label: "Jobbtillväxt (%)",       short: "Jobbutv. %", fmt: v => fDec(v, 2, true, " %") },
+                { key: "privShare", label: "Privat sektor andel (%)",short: "Privat %",   fmt: v => fDec(v, 1, false, " %") },
+                { key: "offShare",  label: "Offentlig sektor (%)",   short: "Offentl. %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "netto",     label: "Nettopendling (antal)",  short: "Netto",      fmt: v => fInt(v, true) }
+            ],
+            columns: [
+                { key: "kvot",      short: "Kvot %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "pctDag",    short: "Utv. %", fmt: v => fDec(v, 2, true, " %") },
+                { key: "privShare", short: "Priv %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "offShare",  short: "Off %",  fmt: v => fDec(v, 1, false, " %") }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const secMap = (typeof secData !== "undefined" && secData && secData.series) ? secData.series : {};
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && secMap[c]).map(code => {
+                    const s = secMap[code];
+                    const dagNow  = s.dag_tot  ? s.dag_tot[activeIdx]  : null;
+                    const nattNow = s.natt_tot ? s.natt_tot[activeIdx] : null;
+                    const privNow = s.priv_tot ? s.priv_tot[activeIdx] : (s.privat ? s.privat[activeIdx] : null);
+                    const offNow  = s.off_tot  ? s.off_tot[activeIdx]  : (s.offentlig ? s.offentlig[activeIdx] : null);
+                    const dagBase = (baseIdx >= 0 && s.dag_tot) ? s.dag_tot[baseIdx] : null;
+                    return {
+                        code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–", pop: getLatestMuniPop(code),
+                        vals: {
+                            kvot:      (dagNow !== null && nattNow > 0) ? (dagNow / nattNow) * 100.0 : null,
+                            pctDag:    (dagNow !== null && dagBase > 0) ? ((dagNow - dagBase) / dagBase) * 100.0 : null,
+                            privShare: (privNow !== null && dagNow > 0) ? (privNow / dagNow) * 100.0 : null,
+                            offShare:  (offNow !== null && dagNow > 0)  ? (offNow / dagNow) * 100.0 : null,
+                            netto:     (dagNow !== null && nattNow !== null) ? (dagNow - nattNow) : null
+                        }
+                    };
+                });
+            }
+        });
+
     sortSmallMultiplesCards(cardsData, sortMode);
 
     // Gemensam Y-axel
@@ -14634,6 +15413,72 @@ function renderEmpSector(compSpec, horizon, histLen, activeIdx, secData, secAgeL
             sub: `${fInt(r.diff, true)} pers (${fDec(r.pct, 2, true, " %")}) | Andel: ${fDec(r.shareNow, 1, false, " %")}`
         }));
         renderKpiCards(kpiCardsSec);
+        const visGrps = grpRowsL.filter(r => !r.grp.defaultHidden).slice(0, 4).map(r => r.grp);
+        if (visGrps.length > 0) {
+            const shortSec = (lbl) => (lbl && lbl.length > 14) ? (lbl.slice(0, 13) + "…") : (lbl || "");
+            const secMetrics = [];
+            const secCompVals = {};
+
+            visGrps.forEach(g => {
+                const c = grpMapC[g.id];
+                secCompVals[`sh_${g.id}`]  = c ? c.shareNow : null;
+                secCompVals[`pct_${g.id}`] = c ? c.pct : null;
+                secMetrics.push({
+                    key: `sh_${g.id}`,
+                    label: `${g.label} – andel av dagbefolkning (%)`,
+                    short: `${shortSec(g.label)} %`,
+                    fmt: v => fDec(v, 1, false, " %")
+                });
+            });
+            visGrps.forEach(g => {
+                secMetrics.push({
+                    key: `pct_${g.id}`,
+                    label: `${g.label} – förändring (%)`,
+                    short: `${shortSec(g.label)} utv.`,
+                    fmt: v => fDec(v, 2, true, " %")
+                });
+            });
+
+            attachCommonKpiRanking({
+                viewKey: "tab4_sec_all",
+                title: `Dagbefolkning per sektor (${secAgeLbl}) – ${humanPeriod(pNow)}`,
+                subtitle: `Andel av dagbefolkningen samt förändring (${horizonLabelText(horizon, false, pBase)})`,
+                defaultSort: `sh_${visGrps[0].id}`,
+                cardSortKeys: visGrps.map(g => `sh_${g.id}`),
+                compLabel: compProse,
+                compVals: secCompVals,
+                metrics: secMetrics,
+                columns: (sortKey) => {
+                    const gId = sortKey.replace(/^(sh|pct)_/, "");
+                    return [
+                        { key: `sh_${gId}`,   short: "Andel %",      fmt: v => fDec(v, 1, false, " %") },
+                        { key: `pct_${gId}`,  short: "Förändr. %",   fmt: v => fDec(v, 2, true, " %") },
+                        { key: `diff_${gId}`, short: "Förändr. ant.",fmt: v => fInt(v, true) },
+                        { key: `now_${gId}`,  short: "Syssels.",     fmt: v => fInt(v) }
+                    ];
+                },
+                buildRows: () => {
+                    const skrMap = DATA.skr_groups || {};
+                    const secMap = (secData && secData.series) ? secData.series : {};
+                    const grpCols = visGrps.map(g => ({ id: g.id, cols: g.keys.map(k => `dag_${k}`) }));
+                    return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && secMap[c]).map(code => {
+                        const s = secMap[code];
+                        const vals = {};
+                        grpCols.forEach(gc => {
+                            const st = calcSecArrayStats(s, gc.cols);
+                            vals[`sh_${gc.id}`]   = st.shareNow;
+                            vals[`pct_${gc.id}`]  = st.pct;
+                            vals[`diff_${gc.id}`] = st.diff;
+                            vals[`now_${gc.id}`]  = st.nowVal;
+                        });
+                        return {
+                            code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                            pop: getLatestMuniPop(code), vals
+                        };
+                    });
+                }
+            });
+        }
 
         const secC1Labels = isSameMo ? moMeta.labels : sliceP;
         const secC1Datasets = grpRowsL.map((r, idx) => ({
@@ -14743,6 +15588,32 @@ function renderEmpSector(compSpec, horizon, histLen, activeIdx, secData, secAgeL
             { cls: "highlight-lan",  title: `Östergötlands län`, val: fInt(gLan.nowVal), diff: gLan.diff, sub: `${fInt(gLan.diff, true)} pers (${fDec(gLan.pct, 2, true, " %")}) | Andel: ${fDec(gLan.shareNow, 1, false, " %")}` },
             { cls: "highlight-rik",  title: `Hela riket`, val: fInt(gRik.nowVal), diff: gRik.diff, sub: `${fInt(gRik.diff, true)} pers (${fDec(gRik.pct, 2, true, " %")}) | Andel: ${fDec(gRik.shareNow, 1, false, " %")}` },
         ]);
+        attachCommonKpiRanking({
+            viewKey: "tab4_sector",
+            title: `${grpLabel} (${secAgeLbl}) – ${humanPeriod(pNow)}`,
+            subtitle: `Andel av kommunens dagbefolkning samt förändring (${horizonLabelText(horizon, false, pBase)})`,
+            defaultSort: "share",
+            cardSortKeys: ["share", "pct", "diff", "nowVal"],
+            compLabel: compProse,
+            compVals: { share: gC.shareNow, pct: gC.pct, diff: gC.diff, nowVal: gC.nowVal },
+            metrics: [
+                { key: "share",  label: `Andel av dagbefolkning (%)`, short: "Andel %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "pct",    label: `Förändring (%)`,             short: "Utv. %",  fmt: v => fDec(v, 2, true, " %") },
+                { key: "diff",   label: `Förändring (antal)`,         short: "Utv. ant.", fmt: v => fInt(v, true) },
+                { key: "nowVal", label: `Sysselsatta (antal)`,        short: "Antal",   fmt: v => fInt(v) }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const secMap = (typeof secData !== "undefined" && secData && secData.series) ? secData.series : {};
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && secMap[c]).map(code => {
+                    const g = calcSecArrayStats(secMap[code], selSecCols);
+                    return {
+                        code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–", pop: getLatestMuniPop(code),
+                        vals: { share: g.shareNow, pct: g.pct, diff: g.diff, nowVal: g.nowVal }
+                    };
+                });
+            }
+        });
 
         const grpC1Labels = isSameMo ? moMeta.labels : sliceP;
         const grpC1Datasets = buildComparisonLineDatasets({
@@ -15245,6 +16116,57 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
             { cls: "highlight-lkpg", title: `Svagast utveckling i Linköping`, val: botG ? fInt(botG.diff, true) : "–", diff: botG ? botG.diff : null, sub: botG ? `${botG.grp.label} (${fDec(botG.pct, 2, true, " %")})` : "–" },
             { cls: "highlight-comp", title: `Största grupp i Linköping`, val: bigB ? fInt(bigB.nowVal) : "–", diff: null, sub: bigB ? `${bigB.grp.label} (${fDec(bigB.shareNow, 1, false, " %")})` : "–" }
         ]);
+        const shortBr = (lbl) => (lbl && lbl.length > 16) ? (lbl.slice(0, 15) + "…") : (lbl || "");
+        const topLbl = topG && topG.grp ? topG.grp.label : null;
+        const bigLbl = bigB && bigB.grp ? bigB.grp.label : null;
+
+        attachCommonKpiRanking({
+            viewKey: "tab4_sni",
+            title: `Dagbefolkning per näringsgren (${DATA.sni_age_label}) – ${humanPeriod(pNow)}`,
+            subtitle: `Förändring totalt (${horizonLabelText(horizon, false, pBase)}) samt branschandel i respektive kommun`,
+            defaultSort: "pct",
+            cardSortKeys: ["pct", "topShare", "diff", "bigShare"],
+            compLabel: compProse,
+            compVals: { pct: tC.pct, diff: tC.diff, nowVal: tC.nowVal },
+            metrics: [
+                { key: "pct",    label: "Förändring totalt 15–74 år (%)",    short: "Förändr. %",    fmt: v => fDec(v, 2, true, " %") },
+                { key: "diff",   label: "Förändring totalt 15–74 år (antal)",short: "Förändr. ant.", fmt: v => fInt(v, true) },
+                { key: "nowVal", label: "Dagbefolkning 15–74 år (antal)",    short: "Sysselsatta",   fmt: v => fInt(v) },
+                ...(topG && topG.grp && Array.isArray(topG.grp.keys) ? [{ key: "topShare", label: `Andel i ${topLbl} (%)`, short: `Andel: ${shortBr(topLbl)}`, fmt: v => fDec(v, 1, false, " %") }] : []),
+                ...(bigB && bigB.grp && Array.isArray(bigB.grp.keys) ? [{ key: "bigShare", label: `Andel i ${bigLbl} (%)`, short: `Andel: ${shortBr(bigLbl)}`, fmt: v => fDec(v, 1, false, " %") }] : [])
+            ],
+            columns: (sortKey) => {
+                const base = [
+                    { key: "pct",    short: "Förändr. %",  fmt: v => fDec(v, 2, true, " %") },
+                    { key: "diff",   short: "Förändr. ant.",fmt: v => fInt(v, true) },
+                    { key: "nowVal", short: "Syssels.",    fmt: v => fInt(v) }
+                ];
+                if (sortKey === "bigShare" && bigLbl) {
+                    base.push({ key: "bigShare", short: "Bransch %", fmt: v => fDec(v, 1, false, " %") });
+                } else if (topLbl) {
+                    base.push({ key: "topShare", short: "Bransch %", fmt: v => fDec(v, 1, false, " %") });
+                }
+                return base;
+            },
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const sniMap = (typeof sniData !== "undefined" && sniData && sniData.series) ? sniData.series : (DATA.sni && DATA.sni.series ? DATA.sni.series : {});
+                const topK = (topG && topG.grp && Array.isArray(topG.grp.keys)) ? topG.grp.keys : null;
+                const bigK = (bigB && bigB.grp && Array.isArray(bigB.grp.keys)) ? bigB.grp.keys : null;
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && sniMap[c]).map(code => {
+                    const s = sniMap[code];
+                    const t = calcSniArrayStats(s, ["sni_tot"]);
+                    return {
+                        code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–", pop: getLatestMuniPop(code),
+                        vals: {
+                            pct: t.pct, diff: t.diff, nowVal: t.nowVal,
+                            topShare: topK ? calcSniArrayStats(s, topK).shareNow : null,
+                            bigShare: bigK ? calcSniArrayStats(s, bigK).shareNow : null
+                        }
+                    };
+                });
+            }
+        });
 
         const m1 = chartModes.emp_sni_all_c1;
         if (m1 === "diff_pct") {
@@ -15971,6 +16893,59 @@ function renderHouQ(compSpec, horizon, histLenMonths, activeIdx, lkpg, comp, lan
         { cls: "highlight-comp", title: `${c2WordCap} / 1 000 inv. (${compProse})`, val: fDec(cRate, 2), diff: null, sub: `Linköping: ${fDec(lRate, 2)} | Rullande 4 kv: ${fDec(cR4Rate, 2)}` },
         { cls: "highlight-lan",  title: `${c2WordCap} / 1 000 inv. (Län & Rike)`, val: fDec(lanRate, 2), diff: null, sub: `Östergötlands län (Riket: ${fDec(rikRate, 2)} / 1 000 inv.)` },
     ]);
+    attachCommonKpiRanking({
+        viewKey: "tab5_hou",
+        title: `Bostadsbyggande – ${curHumanRange}`,
+        subtitle: `Byggtakt per 1 000 invånare och antal lägenheter (valda perioden samt rullande 4 kv. t.o.m. ${humanPeriod(qNow)})`,
+        defaultSort: isC2Far ? "farP1k" : "pabP1k",
+        cardSortKeys: ["pabP1k", "farP1k", isC2Far ? "farP1k" : "pabP1k", isC2Far ? "r4FarP1k" : "r4PabP1k"],
+        compLabel: compProse,
+        compVals: {
+            pabP1k: stC.pabP1k, farP1k: stC.farP1k,
+            r4PabP1k: stC.r4PabP1k, r4FarP1k: stC.r4FarP1k,
+            pabNow: stC.pabNow, farNow: stC.farNow
+        },
+        metrics: [
+            { key: "pabP1k",   label: `Påbörjade / 1 000 inv. (${curHumanRange})`, short: "Påb. / 1k",     fmt: v => fDec(v, 2) },
+            { key: "farP1k",   label: `Färdigställda / 1 000 inv. (${curHumanRange})`, short: "Färd. / 1k", fmt: v => fDec(v, 2) },
+            { key: "r4PabP1k", label: "Påbörjade / 1 000 inv. (R4 helår)",         short: "Påb. R4/1k",   fmt: v => fDec(v, 2) },
+            { key: "r4FarP1k", label: "Färdigställda / 1 000 inv. (R4 helår)",     short: "Färd. R4/1k",  fmt: v => fDec(v, 2) },
+            { key: "pabNow",   label: `Påbörjade antal (${curHumanRange})`,        short: "Påb. antal",   fmt: v => fInt(v) },
+            { key: "farNow",   label: `Färdigställda antal (${curHumanRange})`,    short: "Färd. antal",  fmt: v => fInt(v) }
+        ],
+        columns: (sortKey) => {
+            const isFar = (sortKey === "farP1k" || sortKey === "r4FarP1k" || sortKey === "farNow");
+            if (isFar) {
+                return [
+                    { key: "farP1k",   short: "Färd./1k",  fmt: v => fDec(v, 2) },
+                    { key: "r4FarP1k", short: "R4 Färd.",  fmt: v => fDec(v, 2) },
+                    { key: "farNow",   short: "Färd. ant.",fmt: v => fInt(v) },
+                    { key: "pabP1k",   short: "Påb./1k",   fmt: v => fDec(v, 2) }
+                ];
+            }
+            return [
+                { key: "pabP1k",   short: "Påb./1k",   fmt: v => fDec(v, 2) },
+                { key: "r4PabP1k", short: "R4 Påb.",   fmt: v => fDec(v, 2) },
+                { key: "pabNow",   short: "Påb. ant.", fmt: v => fInt(v) },
+                { key: "farP1k",   short: "Färd./1k",  fmt: v => fDec(v, 2) }
+            ];
+        },
+        buildRows: () => {
+            const skrMap = DATA.skr_groups || {};
+            return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && DATA.hou.series[c] && DATA.pop.series[c]).map(code => {
+                const st = houStats(DATA.hou.series[code], DATA.pop.series[code]);
+                return {
+                    code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
+                    pop: quarterPopLookup(DATA.pop.series[code], qNow) || getLatestMuniPop(code),
+                    vals: {
+                        pabP1k: st.pabP1k, farP1k: st.farP1k,
+                        r4PabP1k: st.r4PabP1k, r4FarP1k: st.r4FarP1k,
+                        pabNow: st.pabNow, farNow: st.farNow
+                    }
+                };
+            });
+        }
+    });
 
     const histQuarters = histLenMonths >= 900 ? 999 : Math.max(8, Math.round(histLenMonths / 3));
     const startIdx = Math.max(0, activeIdx - histQuarters + 1);
@@ -16124,7 +17099,12 @@ function renderHouQ(compSpec, horizon, histLenMonths, activeIdx, lkpg, comp, lan
 // ------------------------------------------------------------------------------
 // HJÄLPFUNKTIONER FÖR KPI-KORT, TABELLER & CHART.JS
 // ------------------------------------------------------------------------------
+const commonRankState = { open: false, viewKey: null, sortKey: null, pool: "all" };
+
 function renderKpiCards(items) {
+    const oldDrawer = document.getElementById("rel-kpi-drawer");
+    if (oldDrawer) oldDrawer.style.display = "none";
+
     const grid = document.getElementById("kpi-grid");
     grid.innerHTML = items.map(it => {
         let clsDiff = "";
@@ -16137,6 +17117,170 @@ function renderKpiCards(items) {
             <div class="kpi-sub ${clsDiff}">${it.sub}</div>
         </div>`;
     }).join("");
+}
+
+function attachCommonKpiRanking(cfg) {
+    const grid = document.getElementById("kpi-grid");
+    if (!grid) return;
+    const cards = Array.from(grid.children);
+    if (cards.length === 0) return;
+
+    if (commonRankState.viewKey !== cfg.viewKey) {
+        commonRankState.open = false;
+        commonRankState.viewKey = cfg.viewKey;
+        commonRankState.sortKey = cfg.defaultSort || cfg.metrics[0].key;
+    } else if (!cfg.metrics.some(m => m.key === commonRankState.sortKey)) {
+        commonRankState.sortKey = cfg.defaultSort || cfg.metrics[0].key;
+    }
+
+    let cachedRows = null;
+    const getRows = () => {
+        if (!cachedRows) cachedRows = cfg.buildRows() || [];
+        return cachedRows;
+    };
+
+    function renderDrawer() {
+        let drawer = document.getElementById("rel-kpi-drawer");
+        if (!drawer) {
+            drawer = document.createElement("div");
+            drawer.id = "rel-kpi-drawer";
+            drawer.style.cssText =
+                "margin:10px 0 14px 0; padding:14px 16px; background:#f8fafc; border:1px solid #cbd5e1; " +
+                "border-left:4px solid #005596; border-radius:8px; font-size:0.9em;";
+            grid.insertAdjacentElement("afterend", drawer);
+        }
+
+        if (!commonRankState.open) {
+            drawer.style.display = "none";
+            return;
+        }
+        drawer.style.display = "block";
+        drawer.style.borderLeftColor = "#005596";
+
+        const allRows = getRows();
+        const activeM = cfg.metrics.find(m => m.key === commonRankState.sortKey) || cfg.metrics[0];
+        const pool = allRows.filter(r => {
+            const v = r.vals[activeM.key];
+            if (v === null || v === undefined || Number.isNaN(v)) return false;
+            if (commonRankState.pool === "ge20k")  return (r.pop || 0) >= 20000;
+            if (commonRankState.pool === "ge50k")  return (r.pop || 0) >= 50000;
+            if (commonRankState.pool === "SKR_B3") return r.skrCode === "B3";
+            return true;
+        });
+
+        const sorted = [...pool].sort((a, b) => {
+            const dv = b.vals[activeM.key] - a.vals[activeM.key];
+            return Math.abs(dv) > 1e-12 ? dv : ((b.pop || 0) - (a.pop || 0));
+        });
+
+        const nRanked = sorted.length;
+        const lkpgIdx = sorted.findIndex(r => r.code === "0580");
+        const lkpgRow = lkpgIdx >= 0 ? sorted[lkpgIdx] : allRows.find(r => r.code === "0580");
+        const medRow  = nRanked > 0 ? sorted[Math.floor(nRanked / 2)] : null;
+        const top10   = sorted.slice(0, 10);
+        const bot10   = [...sorted].reverse().slice(0, 10);
+        const cols    = typeof cfg.columns === "function" ? cfg.columns(activeM.key) : (cfg.columns || cfg.metrics.slice(0, 4));
+
+        const miniTable = (rows, reverseRank) =>
+            `<table style="width:100%; border-collapse:collapse; font-size:0.86em;">` +
+            `<thead><tr style="border-bottom:1px solid #cbd5e1; color:#475569; text-align:left;">` +
+            `<th style="padding:4px 5px;">#</th><th style="padding:4px 5px;">Kommun</th><th style="padding:4px 5px;">SKR</th>` +
+            cols.map(c => `<th style="padding:4px 5px; text-align:right;${c.key === activeM.key ? " color:#005596; font-weight:700;" : ""}">${c.short || c.label}</th>`).join("") +
+            `</tr></thead><tbody>` +
+            rows.map((r, idx) => {
+                const rankNum = reverseRank ? (nRanked - idx) : (idx + 1);
+                const bg = r.code === "0580" ? "background:#e0f2fe; font-weight:700;" : (idx % 2 === 1 ? "background:#ffffff;" : "");
+                return `<tr style="${bg} border-bottom:1px solid #e2e8f0;">` +
+                    `<td style="padding:4px 5px; color:#64748b;">${rankNum}</td>` +
+                    `<td style="padding:4px 5px;">${r.name}</td>` +
+                    `<td style="padding:4px 5px; color:#64748b;">${r.skrCode}</td>` +
+                    cols.map(c => {
+                        const v = r.vals[c.key];
+                        const txt = (v !== null && v !== undefined && !Number.isNaN(v)) ? c.fmt(v) : "–";
+                        const bold = c.key === activeM.key ? " font-weight:700; color:#0f172a;" : "";
+                        return `<td style="padding:4px 5px; text-align:right;${bold}">${txt}</td>`;
+                    }).join("") +
+                    `</tr>`;
+            }).join("") + `</tbody></table>`;
+
+        const compVal = cfg.compVals ? cfg.compVals[activeM.key] : null;
+        const lkpgVal = lkpgRow ? lkpgRow.vals[activeM.key] : null;
+
+        drawer.innerHTML =
+            `<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">` +
+            `<div><strong style="color:#0f172a; font-size:1.02em;">📊 Kommunranking – ${cfg.title} (${nRanked} kommuner)</strong>` +
+            `<div style="font-size:0.84em; color:#475569;">${cfg.subtitle} • Sorterat på: <strong>${activeM.label}</strong></div>` +
+            (cfg.noticeHtml || "") +
+            `</div>` +
+            `<button type="button" id="btn-close-common-drawer" style="padding:4px 10px; border:1px solid #cbd5e1; background:#ffffff; border-radius:5px; cursor:pointer; font-size:0.84em;">✕ Stäng</button></div>` +
+
+            `<div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center; margin-bottom:10px;">` +
+            `<span style="font-size:0.82em; color:#475569; font-weight:600;">Sortera:</span>` +
+            cfg.metrics.map(m =>
+                `<button type="button" class="proj-pill-btn ${m.key === activeM.key ? "active" : ""}" data-cr-sort="${m.key}">${m.short || m.label}</button>`
+            ).join("") +
+            `<span class="proj-sep"></span>` +
+            `<span style="font-size:0.82em; color:#475569; font-weight:600;">Urval:</span>` +
+            `<button type="button" class="proj-pill-btn ${commonRankState.pool === "all" ? "active" : ""}" data-cr-pool="all">Alla 290</button>` +
+            `<button type="button" class="proj-pill-btn ${commonRankState.pool === "ge20k" ? "active" : ""}" data-cr-pool="ge20k">≥ 20 000 inv.</button>` +
+            `<button type="button" class="proj-pill-btn ${commonRankState.pool === "ge50k" ? "active" : ""}" data-cr-pool="ge50k">≥ 50 000 inv.</button>` +
+            `<button type="button" class="proj-pill-btn ${commonRankState.pool === "SKR_B3" ? "active" : ""}" data-cr-pool="SKR_B3">SKR B3</button></div>` +
+
+            `<div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">` +
+            `<div style="flex:1 1 180px; padding:8px 10px; border-radius:6px; background:#e0f2fe; border:1px solid #0284c7;">` +
+            `<div style="font-size:0.78em; color:#475569; font-weight:600;">Linköping (0580)</div>` +
+            `<div style="font-size:1.0em; font-weight:700; color:#0f172a;">${lkpgVal !== null && lkpgVal !== undefined ? activeM.fmt(lkpgVal) : "–"}</div>` +
+            `<div style="font-size:0.78em; color:#64748b;">${lkpgIdx >= 0 ? `Plats ${lkpgIdx + 1} av ${nRanked}` : "Utanför urval"}</div></div>` +
+            (cfg.compLabel && compVal !== null && compVal !== undefined ?
+                `<div style="flex:1 1 180px; padding:8px 10px; border-radius:6px; background:#ffffff; border:1px solid #dbe4ee;">` +
+                `<div style="font-size:0.78em; color:#475569; font-weight:600;">${cfg.compLabel}</div>` +
+                `<div style="font-size:1.0em; font-weight:700; color:#0f172a;">${activeM.fmt(compVal)}</div>` +
+                `<div style="font-size:0.78em; color:#64748b;">Vald jämförelse</div></div>` : "") +
+            (medRow ?
+                `<div style="flex:1 1 180px; padding:8px 10px; border-radius:6px; background:#ffffff; border:1px solid #dbe4ee;">` +
+                `<div style="font-size:0.78em; color:#475569; font-weight:600;">Median (${nRanked} kom.)</div>` +
+                `<div style="font-size:1.0em; font-weight:700; color:#0f172a;">${medRow.name}</div>` +
+                `<div style="font-size:0.78em; color:#64748b;">${activeM.fmt(medRow.vals[activeM.key])}</div></div>` : "") +
+            `</div>` +
+
+            `<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:14px;">` +
+            `<div><div style="font-weight:700; color:#0f766e; margin-bottom:5px;">▲ Topp 10 (${activeM.label})</div>${miniTable(top10, false)}</div>` +
+            `<div><div style="font-weight:700; color:#475569; margin-bottom:5px;">▼ Botten 10 (${activeM.label})</div>${miniTable(bot10, true)}</div>` +
+            `</div>`;
+
+        const closeBtn = document.getElementById("btn-close-common-drawer");
+        if (closeBtn) closeBtn.addEventListener("click", () => { commonRankState.open = false; drawer.style.display = "none"; });
+        drawer.querySelectorAll("[data-cr-sort]").forEach(b => {
+            b.addEventListener("click", () => { commonRankState.sortKey = b.dataset.crSort; renderDrawer(); });
+        });
+        drawer.querySelectorAll("[data-cr-pool]").forEach(b => {
+            b.addEventListener("click", () => { commonRankState.pool = b.dataset.crPool; renderDrawer(); });
+        });
+    }
+
+    cards.forEach((card, idx) => {
+        const targetSort = (cfg.cardSortKeys && cfg.cardSortKeys[idx]) || cfg.defaultSort || cfg.metrics[0].key;
+        card.style.cursor = "pointer";
+        card.title = "Klicka för att se Topp 10 / Botten 10 bland Sveriges 290 kommuner";
+        if (!card.querySelector(".kpi-rank-hint")) {
+            const hint = document.createElement("div");
+            hint.className = "kpi-rank-hint";
+            hint.style.cssText = "font-size:0.72em; color:#0284c7; margin-top:4px; opacity:0.85;";
+            hint.textContent = "📊 Klicka för 290-ranking";
+            card.appendChild(hint);
+        }
+        card.onclick = () => {
+            if (commonRankState.open && commonRankState.sortKey === targetSort) {
+                commonRankState.open = false;
+            } else {
+                commonRankState.open = true;
+                commonRankState.sortKey = targetSort;
+            }
+            renderDrawer();
+        };
+    });
+
+    if (commonRankState.open) renderDrawer();
 }
 
 function renderSummaryTable(headers, rows) {
