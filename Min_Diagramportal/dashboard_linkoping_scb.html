@@ -2197,27 +2197,83 @@ function getActiveSectorSchemeGroups() {
         .filter(g => g.keys.length > 0);
 }
 
+function shortSniName(raw, maxLen = 28) {
+    if (!raw) return "";
+    let s = String(raw).trim();
+
+    // 1. Ta bort SCB:s inledande standardfraser så branschen kommer först
+    s = s.replace(/^(företag\s+inom|enheter\s+för|arbetsställen\s+inom|verksamhet\s+inom)\s+/i, "");
+
+    // 2. Korta ned långa SNI 2007-benämningar till kärnnamn
+    const map = [
+        [/jordbruk,\s*skogsbruk\s*och\s*fiske/gi, "Jord- & skogsbruk"],
+        [/tillverkningsindustri;\s*utvinning\s*av\s*mineral/gi, "Tillverkning & utvinning"],
+        [/tillverkning\s*och\s*utvinning/gi, "Tillverkning & utvinning"],
+        [/energi-\s*och\s*miljöförsörjning/gi, "Energi & miljö"],
+        [/försörjning\s*av\s*el,\s*gas,\s*värme\s*och\s*kyla/gi, "El, gas & värme"],
+        [/vattenförsörjning;\s*avloppsrening,\s*avfallshantering\s*och\s*sanering/gi, "Vatten & avfall"],
+        [/handel;\s*transport\s*och\s*magasinering;\s*hotell-\s*och\s*restaurangverksamhet/gi, "Handel, transport & hotell"],
+        [/handel;\s*reparation\s*av\s*motorfordon\s*och\s*motorcyklar/gi, "Handel & motorfordon"],
+        [/transport\s*och\s*magasinering/gi, "Transport & magasinering"],
+        [/hotell-\s*och\s*restaurangverksamhet/gi, "Hotell & restaurang"],
+        [/informations-\s*och\s*kommunikationsverksamhet/gi, "Info & kommunikation"],
+        [/information\s*och\s*kommunikation/gi, "Info & kommunikation"],
+        [/finansiell\s*verksamhet\s*och\s*försäkringsverksamhet/gi, "Finans & försäkring"],
+        [/finans-\s*och\s*försäkringsverksamhet/gi, "Finans & försäkring"],
+        [/juridik,\s*ekonomi,\s*vetenskap\s*och\s*teknik/gi, "Juridik, ekonomi & teknik"],
+        [/uthyrning,\s*fastighetsservice,\s*resetjänster\s*och\s*andra\s*stödtjänster/gi, "Uthyrning & stödtjänster"],
+        [/offentlig\s*förvaltning\s*och\s*försvar;\s*obligatorisk\s*socialförsäkring/gi, "Offentlig förvaltning"],
+        [/offentlig\s*förvaltning\s*och\s*försvar/gi, "Offentlig förvaltning"],
+        [/vård\s*och\s*omsorg;\s*sociala\s*tjänster/gi, "Vård & omsorg"],
+        [/kulturella\s*och\s*personliga\s*tjänster(\s*m\.m\.)?/gi, "Kultur & personliga tjänster"],
+        [/kultur,\s*nöje\s*och\s*fritid/gi, "Kultur, nöje & fritid"],
+        [/annan\s*serviceverksamhet(\s*m\.m\.)?/gi, "Annan service"],
+        [/förvärvsarbete\s*i\s*hushåll;\s*verksamhet\s*vid\s*internationella\s*organisationer.*/gi, "Hushåll & internat. org."],
+        [/förvärvsarbete\s*i\s*hushåll.*/gi, "Hushållsarbete"],
+        [/verksamhet\s*vid\s*internationella\s*organisationer.*/gi, "Internat. organisationer"],
+        [/okänd\s*näringsgren|uppgift\s*saknas/gi, "Okänd bransch"]
+    ];
+    for (const [rx, rep] of map) s = s.replace(rx, rep);
+
+    s = s.replace(/[,;]?\s*m\.m\.$/i, "").trim();
+    if (s.length > 0) s = s.charAt(0).toUpperCase() + s.slice(1);
+
+    if (s.length <= maxLen) return s;
+    const cut = s.slice(0, maxLen - 1);
+    const sp = cut.lastIndexOf(" ");
+    return (sp > 12 ? cut.slice(0, sp) : cut).replace(/[,;:\-–]+$/, "") + "…";
+}
+
+function ensureShortSniMeta() {
+    if (!DATA || !Array.isArray(DATA.sni_meta) || DATA._sniShortApplied) return;
+    DATA.sni_meta.forEach(bm => {
+        if (!bm.fullLabel) bm.fullLabel = bm.label || bm.short || "";
+        bm.short = shortSniName(bm.label || bm.short, 28);
+    });
+    DATA._sniShortApplied = true;
+}
+
 function getActiveSniSchemeGroups() {
+    ensureShortSniMeta();
     const schemeId = document.getElementById("sel-sni-scheme").value;
     const scheme = GROUPING_SCHEMES.sni.find(s => s.id === schemeId) || GROUPING_SCHEMES.sni[0];
     if (!scheme.groups) {
         return (DATA.sni_meta || [])
             .filter(bm => !isSniUnknownBranch(bm))
-            .map(bm => ({ id: bm.key, label: bm.short, keys: [bm.key] }));
+            .map(bm => ({ id: bm.key, label: bm.short, fullLabel: bm.fullLabel || bm.label, keys: [bm.key] }));
     }
     const used = new Set();
     const resolved = scheme.groups.map(g => {
         const ks = findSniKeysByCodes(g.sniCodes).filter(k => !used.has(k));
         ks.forEach(k => used.add(k));
-        return { id: g.id, label: g.label, keys: ks };
+        return { id: g.id, label: shortSniName(g.label, 28), fullLabel: g.label, keys: ks };
     }).filter(g => g.keys.length > 0);
 
-    // Säkerhetsnät: om någon SCB-bransch inte matchades läggs den i "Övriga branscher"
     const leftover = (DATA.sni_meta || [])
         .filter(bm => !isSniUnknownBranch(bm) && !used.has(bm.key))
         .map(bm => bm.key);
     if (leftover.length > 0) {
-        resolved.push({ id: "k_leftover", label: "Övriga ej klassificerade branscher", keys: leftover });
+        resolved.push({ id: "k_leftover", label: "Övriga branscher", fullLabel: "Övriga ej klassificerade branscher", keys: leftover });
     }
     return resolved;
 }
@@ -4133,7 +4189,8 @@ function renderRelAnalysis(compSpec, horizon, popIdx, secIdx, houIdx, secData, s
     if (activeRelSub === "leadlag") {
         renderRelLeadLag(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secData);
     } else if (activeRelSub === "stability" || activeRelSub === "rolling") {
-        renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secData);
+        const rawSeries = { popLkpg, popComp, popLan, popRik, houLkpg, houComp, houLan, houRik };
+        renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secData, rawSeries);
     } else if (activeRelSub === "cross") {
         renderRelCrossSection(compSpec, qPeriods, popIdxMap, secIdxMap, secData, secAgeLbl);
     } else {
@@ -4680,35 +4737,52 @@ function renderRelLeadLag(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
         c1Wrap.appendChild(trBtn);
     }
 
-    // Knappar över Diagram 2: "Väck" jämförelsestaplar + återställ klickad förskjutning
+    // Knappar över Diagram 2
+    if (!["pop_comp_far", "bal_ratio", "bal_per1k", "epochs_r", "epochs_lag"].includes(chartModes.rel_6b_c2)) {
+        chartModes.rel_6b_c2 = "pop_comp_far";
+    }
+    renderToggleGroup("chart2-toggle", "rel_6b_c2", [
+        { value: "pop_comp_far", label: "Komponenter & bostäder (R12)" },
+        { value: "bal_ratio",    label: "Folkökning / bostad" },
+        { value: "bal_per1k",    label: "Per 1 000 inv." },
+        { value: "epochs_r",     label: "Epokjämförelse (r)" },
+        { value: "epochs_lag",   label: "Optimal lag / epok" }
+    ]);
+
     const c2Wrap = document.getElementById("chart2-toggle");
     if (c2Wrap) {
-        c2Wrap.innerHTML = "";
-        c2Wrap.classList.add("visible");
+        c2Wrap.style.display = "flex";
+        c2Wrap.style.flexWrap = "wrap";
+        c2Wrap.style.alignItems = "center";
+        c2Wrap.style.gap = "5px";
 
-        const cmpBtn = document.createElement("button");
-        cmpBtn.type = "button";
-        cmpBtn.className = `proj-pill-btn ${rel6aShowCompBars ? "active" : ""}`;
-        cmpBtn.setAttribute("aria-pressed", String(rel6aShowCompBars));
-        cmpBtn.textContent = rel6aShowCompBars ? `✓ Jämförelse: ${refName}` : `+ Jämför med ${refName}`;
-        cmpBtn.title = `Visa ${refName} som jämförelsestaplar bredvid ${regName} i korrelogrammet`;
-        cmpBtn.addEventListener("click", () => {
-            rel6aShowCompBars = !rel6aShowCompBars;
-            refreshDashboard();
-        });
-        c2Wrap.appendChild(cmpBtn);
+        if (chartModes.rel_6b_c2 === "pop_comp_far") {
+            const lineBreak = document.createElement("div");
+            lineBreak.style.cssText = "flex-basis:100%; height:2px;";
+            c2Wrap.appendChild(lineBreak);
 
-        if (rel6aManualLag !== null) {
-            const rstBtn = document.createElement("button");
-            rstBtn.type = "button";
-            rstBtn.className = "proj-pill-btn";
-            rstBtn.textContent = `↺ Återgå till topp (${bestK > 0 ? "+" : ""}${bestK}K)`;
-            rstBtn.title = "Återställ diagrammet till automatiskt starkaste förskjutning";
-            rstBtn.addEventListener("click", () => {
-                rel6aManualLag = null;
-                refreshDashboard();
+            const regLbl = document.createElement("span");
+            regLbl.style.cssText = "font-size:0.82em; color:#475569; font-weight:600; margin-right:2px;";
+            regLbl.textContent = "Region:";
+            c2Wrap.appendChild(regLbl);
+
+            const regChoices = [
+                { key: "lkpg", label: "Linköping" },
+                { key: "comp", label: compProse },
+                { key: "lan",  label: "Östergötlands län" },
+                { key: "rik",  label: "Hela riket" }
+            ];
+            regChoices.forEach(rc => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = `proj-pill-btn ${rel6bCompChartRegion === rc.key ? "active" : ""}`;
+                btn.textContent = rc.label;
+                btn.addEventListener("click", () => {
+                    rel6bCompChartRegion = rc.key;
+                    refreshDashboard();
+                });
+                c2Wrap.appendChild(btn);
             });
-            c2Wrap.appendChild(rstBtn);
         }
     }
 
@@ -5163,7 +5237,168 @@ function rel6bCalcBalanceSeries(codes, qPeriods, popIdxMap) {
     };
 }
 
-function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secData) {
+let rel6bCompChartRegion = "lkpg";  // "lkpg" | "comp" | "lan" | "rik"
+let rel6bCapTrendType    = "poly2"; // "poly2" | "exp"
+
+function rel6bFitTrend(ys, mode = "poly2") {
+    const pts = [];
+    ys.forEach((v, i) => {
+        if (v !== null && v !== undefined && Number.isFinite(v)) {
+            if (mode !== "exp" || v > 0) pts.push({ x: i + 1, y: v });
+        }
+    });
+    const n = pts.length;
+    if (n < 3) return { vals: ys.map(() => null), eq: "", r2: null };
+
+    const meanY = pts.reduce((acc, p) => acc + p.y, 0) / n;
+    const calcR2 = (predFn) => {
+        let ssTot = 0, ssRes = 0;
+        pts.forEach(p => {
+            const yh = predFn(p.x);
+            ssTot += (p.y - meanY) ** 2;
+            ssRes += (p.y - yh) ** 2;
+        });
+        return ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : null;
+    };
+
+    if (mode === "exp") {
+        let sx = 0, slny = 0, sxx = 0, sxlny = 0;
+        pts.forEach(p => {
+            const ly = Math.log(p.y);
+            sx += p.x; slny += ly; sxx += p.x * p.x; sxlny += p.x * ly;
+        });
+        const denom = n * sxx - sx * sx;
+        if (Math.abs(denom) < 1e-12) return { vals: ys.map(() => null), eq: "", r2: null };
+        const B = (n * sxlny - sx * slny) / denom;
+        const A = (slny - B * sx) / n;
+        const a = Math.exp(A);
+        const pred = (x) => a * Math.exp(B * x);
+        return {
+            vals: ys.map((_, i) => Number(pred(i + 1).toFixed(6))),
+            eq: `y = ${a.toFixed(4).replace(".", ",")}·e^(${B >= 0 ? "+" : ""}${B.toFixed(4).replace(".", ",")}x)`,
+            r2: calcR2(pred)
+        };
+    }
+
+    // Polynom grad 2 (minsta kvadratmetoden): y = a2*x^2 + a1*x + a0
+    let s0 = n, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+    pts.forEach(p => {
+        const x = p.x, x2 = x * x;
+        s1 += x; s2 += x2; s3 += x2 * x; s4 += x2 * x2;
+        t0 += p.y; t1 += x * p.y; t2 += x2 * p.y;
+    });
+    const M = [
+        [s0, s1, s2, t0],
+        [s1, s2, s3, t1],
+        [s2, s3, s4, t2]
+    ];
+    for (let col = 0; col < 3; col++) {
+        let maxRow = col;
+        for (let r = col + 1; r < 3; r++) {
+            if (Math.abs(M[r][col]) > Math.abs(M[maxRow][col])) maxRow = r;
+        }
+        [M[col], M[maxRow]] = [M[maxRow], M[col]];
+        if (Math.abs(M[col][col]) < 1e-12) return { vals: ys.map(() => null), eq: "", r2: null };
+        for (let r = col + 1; r < 3; r++) {
+            const f = M[r][col] / M[col][col];
+            for (let c = col; c <= 3; c++) M[r][c] -= f * M[col][c];
+        }
+    }
+    const a2 = M[2][3] / M[2][2];
+    const a1 = (M[1][3] - M[1][2] * a2) / M[1][1];
+    const a0 = (M[0][3] - M[0][1] * a1 - M[0][2] * a2) / M[0][0];
+    const pred = (x) => a2 * x * x + a1 * x + a0;
+    const fmtCoef = (v) => (Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(1).replace(".", ",") : v.toFixed(4).replace(".", ","));
+    const eq = `y = ${fmtCoef(a2)}x² ${a1 >= 0 ? "+" : "−"} ${fmtCoef(Math.abs(a1))}x ${a0 >= 0 ? "+" : "−"} ${fmtCoef(Math.abs(a0))}`;
+    return {
+        vals: ys.map((_, i) => Number(pred(i + 1).toFixed(6))),
+        eq,
+        r2: calcR2(pred)
+    };
+}
+
+function rel6bBuildAnnualRollingBars(popS, houS, popPeriods, houPeriods, popIdxMap) {
+    if (!popS || !popPeriods || popPeriods.length === 0) return null;
+
+    const nPop = popPeriods.length;
+    const diffArr = (a, b) => (Array.isArray(a) && Array.isArray(b))
+        ? a.map((v, i) => (v !== null && v !== undefined && b[i] !== null && b[i] !== undefined) ? (v - b[i]) : null)
+        : null;
+
+    const fodArr = popS.fod_net || popS.fn || popS.fod_overskott || diffArr(popS.fod, popS.dod);
+    const inArr  = popS.in_net  || popS.in  || diffArr(popS.in_flytt, popS.ut_flytt);
+    let utArr    = popS.ut_net  || popS.un  || popS.utr_net || diffArr(popS.inv, popS.utv);
+    if (!utArr && Array.isArray(popS.fo) && Array.isArray(fodArr) && Array.isArray(inArr)) {
+        utArr = popS.fo.map((v, i) => (v !== null && fodArr[i] !== null && inArr[i] !== null) ? (v - fodArr[i] - inArr[i]) : null);
+    }
+    if (!fodArr || !inArr || !utArr) return null;
+
+    const firstPopY = parseInt(popPeriods[0].slice(0, 4), 10);
+    const lastPopP  = popPeriods[nPop - 1];
+    const lastPopY  = parseInt(lastPopP.slice(0, 4), 10);
+    const lastPopM  = parseInt(lastPopP.slice(5), 10);
+
+    const houQMap = new Map();
+    let lastValidHouIdx = -1;
+    let firstHouY = null;
+    (houPeriods || []).forEach((qp, idx) => {
+        const pq = relParseQuarter(qp);
+        if (pq) {
+            houQMap.set(`${pq.y}K${pq.q}`, idx);
+            if (firstHouY === null || pq.y < firstHouY) firstHouY = pq.y;
+        }
+        if (houS && houS.far_tot && houS.far_tot[idx] !== null && houS.far_tot[idx] !== undefined) {
+            lastValidHouIdx = idx;
+        }
+    });
+
+    const sumHouR4 = (endQIdx) => {
+        if (!houS || !houS.far_tot || endQIdx < 3) return null;
+        let s = 0;
+        for (let k = endQIdx - 3; k <= endQIdx; k++) {
+            const v = houS.far_tot[k];
+            if (v === null || v === undefined || Number.isNaN(v)) return null;
+            s += v;
+        }
+        return s;
+    };
+
+    const startY = Math.max(firstPopY, firstHouY || firstPopY);
+    const labels = [], fod = [], inNet = [], utNet = [], far = [], popTot = [], farPerCap = [], popSpans = [], houSpans = [];
+
+    for (let y = startY; y <= lastPopY; y++) {
+        const isOngoing = (y === lastPopY && lastPopM < 12);
+        const endMCode  = isOngoing ? lastPopP : `${y}M12`;
+        const vFod = relRolling12MonthSum(fodArr, popIdxMap, endMCode);
+        const vIn  = relRolling12MonthSum(inArr,  popIdxMap, endMCode);
+        const vUt  = relRolling12MonthSum(utArr,  popIdxMap, endMCode);
+        if (vFod === null || vIn === null || vUt === null) continue;
+
+        const mEndIdx = popIdxMap.get(endMCode);
+        const vFm = (mEndIdx !== undefined && popS.fm && popS.fm[mEndIdx] > 0) ? popS.fm[mEndIdx] : null;
+
+        let qIdx = houQMap.has(`${y}K4`) ? houQMap.get(`${y}K4`) : -1;
+        if (qIdx < 0 && y === lastPopY && lastValidHouIdx >= 3) {
+            qIdx = lastValidHouIdx;
+        }
+        const vFar = qIdx >= 3 ? sumHouR4(qIdx) : null;
+        const vCap = (vFar !== null && vFm !== null && vFm > 0) ? Number((vFar / vFm).toFixed(6)) : null;
+
+        labels.push(isOngoing ? `${y} (R12)` : String(y));
+        fod.push(Math.round(vFod));
+        inNet.push(Math.round(vIn));
+        utNet.push(Math.round(vUt));
+        far.push(vFar !== null ? Math.round(vFar) : null);
+        popTot.push(vFm !== null ? Math.round(vFm) : null);
+        farPerCap.push(vCap);
+        popSpans.push(isOngoing ? `R12 t.o.m. ${lastPopP}` : `Helår ${y}`);
+        houSpans.push(qIdx >= 3 ? (isOngoing || !houQMap.has(`${y}K4`) ? `R4 t.o.m. ${houPeriods[qIdx]}` : `Helår ${y}`) : "saknas");
+    }
+
+    return labels.length > 0 ? { labels, fod, inNet, utNet, far, popTot, farPerCap, popSpans, houSpans } : null;
+}
+
+function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secData, rawSeries) {
     const pairKey    = document.getElementById("sel-rel-pair").value;
     const rawWinVal  = Number((document.getElementById("sel-rel-window") || { value: "16" }).value) || 16;
     const winQ       = rawWinVal <= 8 ? rawWinVal * 4 : rawWinVal;
@@ -5436,79 +5671,300 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     renderRel6BKpiDrawer(drawerCtx);
 
     // Knappar över Diagram 1
-    if (!["r", "r2"].includes(chartModes.rel_6b_c1)) chartModes.rel_6b_c1 = "r";
+    if (!["r", "r2", "pop_far_cap"].includes(chartModes.rel_6b_c1)) chartModes.rel_6b_c1 = "r";
     renderToggleGroup("chart1-toggle", "rel_6b_c1", [
-        { value: "r",  label: "Rullande korrelation (r)" },
-        { value: "r2", label: "Förklaringsgrad (R² %)" }
+        { value: "r",           label: "Rullande korrelation (r)" },
+        { value: "r2",          label: "Förklaringsgrad (R² %)" },
+        { value: "pop_far_cap", label: "Befolkn. & bygg/cap" }
     ]);
     const c1Wrap = document.getElementById("chart1-toggle");
     if (c1Wrap) {
-        const sep = document.createElement("span");
-        sep.className = "proj-sep";
-        c1Wrap.appendChild(sep);
+        c1Wrap.style.cssText =
+            "display:flex; flex-wrap:wrap; align-items:center; gap:3px 4px; " +
+            "width:100%; max-width:100%; box-sizing:border-box; padding:3px 4px;";
 
-        const trBtn = document.createElement("button");
-        trBtn.type = "button";
-        trBtn.className = `proj-pill-btn ${rel6bTrendMode === "diff" ? "active" : ""}`;
-        trBtn.setAttribute("aria-pressed", String(rel6bTrendMode === "diff"));
-        trBtn.textContent = rel6bTrendMode === "diff" ? "✓ Vändpunkter (trendrensad)" : "Vändpunkter (trendrensad)";
-        trBtn.title = "Räknar på kvartalsförändringen i R4/R12 för att filtrera bort långa trender";
-        trBtn.addEventListener("click", () => {
-            rel6bTrendMode = (rel6bTrendMode === "diff") ? "level" : "diff";
-            refreshDashboard();
+        c1Wrap.querySelectorAll(".toggle-btn").forEach(b => {
+            b.style.padding = "3px 7px";
+            b.style.fontSize = "0.78em";
+            b.style.whiteSpace = "nowrap";
         });
-        c1Wrap.appendChild(trBtn);
+
+        if (chartModes.rel_6b_c1 === "pop_far_cap") {
+            const lineBreak = document.createElement("div");
+            lineBreak.style.cssText = "flex-basis:100%; width:100%; height:0; margin:0;";
+            c1Wrap.appendChild(lineBreak);
+
+            const regLbl = document.createElement("span");
+            regLbl.style.cssText = "font-size:0.75em; color:#475569; font-weight:600; margin:0 2px 0 3px;";
+            regLbl.textContent = "Region:";
+            c1Wrap.appendChild(regLbl);
+
+            const shortCompLbl = compProse.length > 20
+                ? compProse.replace(/^Jämförbara större städer/i, "Urval").replace(/^Övriga kommuner i /i, "")
+                : compProse;
+
+            const regChoices = [
+                { key: "lkpg", label: "Linköping",    full: "Linköping (0580)" },
+                { key: "comp", label: shortCompLbl,   full: compProse },
+                { key: "lan",  label: "Östergötland", full: "Östergötlands län (05)" },
+                { key: "rik",  label: "Riket",        full: "Hela riket (00)" }
+            ];
+            regChoices.forEach(rc => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = `proj-pill-btn ${rel6bCompChartRegion === rc.key ? "active" : ""}`;
+                btn.style.cssText = "padding:2px 6px; font-size:0.75em; line-height:1.25; white-space:nowrap;";
+                btn.textContent = rc.label;
+                btn.title = rc.full;
+                btn.addEventListener("click", () => {
+                    rel6bCompChartRegion = rc.key;
+                    refreshDashboard();
+                });
+                c1Wrap.appendChild(btn);
+            });
+
+            const sep = document.createElement("span");
+            sep.className = "proj-sep";
+            c1Wrap.appendChild(sep);
+
+            const trBtn = document.createElement("button");
+            trBtn.type = "button";
+            trBtn.className = "proj-pill-btn active";
+            trBtn.style.cssText = "padding:2px 6px; font-size:0.75em; line-height:1.25; white-space:nowrap;";
+            trBtn.textContent = rel6bCapTrendType === "poly2" ? "Trend: Polynom (grad 2)" : "Trend: Exponentiell";
+            trBtn.title = "Klicka för att växla mellan polynomisk trendlinje (grad 2) och exponentiell trendlinje";
+            trBtn.addEventListener("click", () => {
+                rel6bCapTrendType = (rel6bCapTrendType === "poly2") ? "exp" : "poly2";
+                refreshDashboard();
+            });
+            c1Wrap.appendChild(trBtn);
+        } else {
+            const sep = document.createElement("span");
+            sep.className = "proj-sep";
+            c1Wrap.appendChild(sep);
+
+            const trBtn = document.createElement("button");
+            trBtn.type = "button";
+            trBtn.className = `proj-pill-btn ${rel6bTrendMode === "diff" ? "active" : ""}`;
+            trBtn.style.cssText = "padding:2px 7px; font-size:0.76em; line-height:1.25; white-space:nowrap;";
+            trBtn.setAttribute("aria-pressed", String(rel6bTrendMode === "diff"));
+            trBtn.textContent = rel6bTrendMode === "diff" ? "✓ Vändpunkter (trendrensad)" : "Vändpunkter (trendrensad)";
+            trBtn.title = "Räknar på kvartalsförändringen i R4/R12 för att filtrera bort långa trender";
+            trBtn.addEventListener("click", () => {
+                rel6bTrendMode = (rel6bTrendMode === "diff") ? "level" : "diff";
+                refreshDashboard();
+            });
+            c1Wrap.appendChild(trBtn);
+        }
     }
 
     // Knappar över Diagram 2
-    if (!["bal_ratio", "bal_per1k", "epochs_r", "epochs_lag"].includes(chartModes.rel_6b_c2)) {
-        chartModes.rel_6b_c2 = "bal_ratio";
+    if (!["pop_comp_far", "bal_ratio", "bal_per1k", "epochs_r", "epochs_lag"].includes(chartModes.rel_6b_c2)) {
+        chartModes.rel_6b_c2 = "pop_comp_far";
     }
     renderToggleGroup("chart2-toggle", "rel_6b_c2", [
-        { value: "bal_ratio",  label: "Folkökning / ny bostad" },
-        { value: "bal_per1k",  label: "Byggande vs Folkökning (per 1k)" },
-        { value: "epochs_r",   label: "Epokjämförelse (r)" },
-        { value: "epochs_lag", label: "Optimal lag per epok" }
+        { value: "pop_comp_far", label: "Komponenter & bostäder" },
+        { value: "bal_ratio",    label: "Folkökning / bostad" },
+        { value: "bal_per1k",    label: "Per 1 000 inv." },
+        { value: "epochs_r",     label: "Epokjämförelse" },
+        { value: "epochs_lag",   label: "Optimal lag / epok" }
     ]);
 
-    // Diagram 1
-    let firstPlotIdx = rollLkpg.rArr.findIndex((v, i) => i >= first2010QIdx && (v !== null || rollComp.rArr[i] !== null || rollRik.rArr[i] !== null));
-    if (firstPlotIdx < 0) firstPlotIdx = first2010QIdx;
-    const lbls1 = qPeriods.slice(firstPlotIdx);
-    const isR2Mode = (chartModes.rel_6b_c1 === "r2");
+    const c2Wrap = document.getElementById("chart2-toggle");
+    if (c2Wrap) {
+        c2Wrap.style.cssText =
+            "display:flex; flex-wrap:wrap; align-items:center; gap:3px 4px; " +
+            "width:100%; max-width:100%; box-sizing:border-box; padding:3px 4px;";
 
-    const pickArr = (obj) => (isR2Mode ? obj.r2Arr : obj.rArr).slice(firstPlotIdx);
-    const critPos = rollLkpg.critArr.slice(firstPlotIdx);
-    const critNeg = critPos.map(v => (v !== null ? -v : null));
+        c2Wrap.querySelectorAll(".toggle-btn").forEach(b => {
+            b.style.padding = "3px 7px";
+            b.style.fontSize = "0.78em";
+            b.style.whiteSpace = "nowrap";
+        });
 
-    document.getElementById("chart1-title").textContent =
-        `${isR2Mode ? "Rullande förklaringsgrad (R² %)" : "Rullande korrelation (r)"} – ${fDec(effWinQ / 4, 1)}-årsfönster vid lag ${lagLbl}`;
-    document.getElementById("chart1-sub").textContent =
-        `Varje punkt visar sambandet under de föregående ${effWinQ} kvartalen t.o.m. angivet kvartal (${modeTxt})`;
+        if (chartModes.rel_6b_c2 === "pop_comp_far") {
+            const lineBreak = document.createElement("div");
+            lineBreak.style.cssText = "flex-basis:100%; width:100%; height:0; margin:0;";
+            c2Wrap.appendChild(lineBreak);
 
-    const c1Datasets = [
-        { label: "Linköping",         data: pickArr(rollLkpg), borderColor: COLORS.lkpg, backgroundColor: COLORS.lkpg, borderWidth: 2.8, pointRadius: 0, tension: 0.18 },
-        { label: compSpec.label,      data: pickArr(rollComp), borderColor: COLORS.comp, backgroundColor: COLORS.comp, borderWidth: 2.2, pointRadius: 0, tension: 0.18 },
-        { label: "Östergötlands län", data: pickArr(rollLan),  borderColor: COLORS.lan,  backgroundColor: COLORS.lan,  borderWidth: 1.7, borderDash: [4, 3], pointRadius: 0, tension: 0.18 },
-        { label: "Hela riket",        data: pickArr(rollRik),  borderColor: COLORS.rik,  backgroundColor: COLORS.rik,  borderWidth: 1.7, borderDash: [6, 4], pointRadius: 0, tension: 0.18 }
-    ];
-    if (!isR2Mode) {
-        c1Datasets.push(
-            { label: "+95 % brusgräns", data: critPos, borderColor: "rgba(180, 83, 9, 0.55)", borderDash: [5, 4], borderWidth: 1.3, pointRadius: 0, fill: false },
-            { label: "−95 % brusgräns", data: critNeg, borderColor: "rgba(180, 83, 9, 0.55)", borderDash: [5, 4], borderWidth: 1.3, pointRadius: 0, fill: false }
-        );
+            const regLbl = document.createElement("span");
+            regLbl.style.cssText = "font-size:0.76em; color:#475569; font-weight:600; margin:0 2px 0 3px;";
+            regLbl.textContent = "Region:";
+            c2Wrap.appendChild(regLbl);
+
+            const shortCompLbl = compProse.length > 22
+                ? compProse.replace(/^Jämförbara större städer/i, "Urval").replace(/^Övriga kommuner i /i, "")
+                : compProse;
+
+            const regChoices = [
+                { key: "lkpg", label: "Linköping",    full: "Linköping (0580)" },
+                { key: "comp", label: shortCompLbl,   full: compProse },
+                { key: "lan",  label: "Östergötland", full: "Östergötlands län (05)" },
+                { key: "rik",  label: "Riket",        full: "Hela riket (00)" }
+            ];
+            regChoices.forEach(rc => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = `proj-pill-btn ${rel6bCompChartRegion === rc.key ? "active" : ""}`;
+                btn.style.cssText = "padding:2px 7px; font-size:0.76em; line-height:1.25; white-space:nowrap;";
+                btn.textContent = rc.label;
+                btn.title = rc.full;
+                btn.addEventListener("click", () => {
+                    rel6bCompChartRegion = rc.key;
+                    refreshDashboard();
+                });
+                c2Wrap.appendChild(btn);
+            });
+        }
     }
 
-    const opts1 = baseChartOptions(isR2Mode ? "Förklaringsgrad R² (%)" : "Rullande korrelation (r)");
-    opts1.scales.y = isR2Mode
-        ? { ...(opts1.scales.y || {}), min: 0, max: 100 }
-        : { ...(opts1.scales.y || {}), min: -1, max: 1 };
+    // Diagram 1
+    if (chartModes.rel_6b_c1 === "pop_far_cap") {
+        const rs = rawSeries || {};
+        const regPick = rel6bCompChartRegion === "comp"
+            ? { name: compProse, popS: rs.popComp, houS: rs.houComp }
+            : (rel6bCompChartRegion === "lan"
+                ? { name: "Östergötlands län", popS: rs.popLan, houS: rs.houLan }
+                : (rel6bCompChartRegion === "rik"
+                    ? { name: "Hela riket", popS: rs.popRik, houS: rs.houRik }
+                    : { name: "Linköping", popS: rs.popLkpg, houS: rs.houLkpg }));
 
-    drawChart1({
-        type: "line",
-        data: { labels: lbls1, datasets: c1Datasets },
-        options: opts1
-    });
+        const barPack = rel6bBuildAnnualRollingBars(
+            regPick.popS, regPick.houS, DATA.pop.periods || [], DATA.hou.periods || [], popIdxMap
+        );
+        const trendObj = barPack ? rel6bFitTrend(barPack.farPerCap, rel6bCapTrendType) : { vals: [], eq: "", r2: null };
+        const spanHead = barPack ? `${barPack.labels[0]}–${barPack.labels[barPack.labels.length - 1]}` : "";
+
+        document.getElementById("chart1-title").textContent =
+            `Befolkning och bostadsbyggande per capita i ${regPick.name} (${spanHead})`;
+        document.getElementById("chart1-sub").textContent = trendObj.eq
+            ? `Vänster axel: Folkmängd • Höger axel: Färdigställda bostäder / capita • Trend (${rel6bCapTrendType === "poly2" ? "polynom grad 2" : "exp."}): ${trendObj.eq}${trendObj.r2 !== null ? ` (R² = ${fDec(trendObj.r2 * 100, 0, false, " %")})` : ""}`
+            : `Vänster axel: Folkmängd • Höger axel: Färdigställda bostäder per capita`;
+
+        const opts1 = baseChartOptions("Folkmängd (antal)");
+        opts1.scales.y = {
+            ...(opts1.scales.y || {}),
+            position: "left",
+            grace: "5%",
+            title: { display: true, text: "Folkmängd (antal)", color: "#002060" }
+        };
+        opts1.scales.y1 = {
+            position: "right",
+            min: 0,
+            grace: "8%",
+            grid: { drawOnChartArea: false },
+            title: { display: true, text: "Byggande / capita", color: "#4b7b94" },
+            ticks: {
+                callback: (v) => Number(v).toFixed(3).replace(".", ",")
+            }
+        };
+        opts1.plugins = opts1.plugins || {};
+        opts1.plugins.legend = { ...(opts1.plugins.legend || {}), position: "bottom" };
+        opts1.plugins.tooltip = {
+            mode: "index",
+            intersect: false,
+            callbacks: {
+                label: (item) => {
+                    const v = item.parsed.y;
+                    if (v === null || v === undefined) return "";
+                    const idx = item.dataIndex;
+                    if (item.datasetIndex === 0) {
+                        return `${item.dataset.label}: ${fInt(v)} inv. (${barPack.popSpans[idx]})`;
+                    }
+                    if (item.datasetIndex === 1) {
+                        const farSt = barPack.far[idx] !== null ? ` (${fInt(barPack.far[idx])} bostäder, ${fDec(v * 1000, 1)} / 1 000 inv.)` : "";
+                        return `${item.dataset.label}: ${Number(v).toFixed(4).replace(".", ",")}${farSt}`;
+                    }
+                    return `${item.dataset.label}: ${Number(v).toFixed(4).replace(".", ",")}`;
+                }
+            }
+        };
+
+        drawChart1({
+            type: "line",
+            data: barPack ? {
+                labels: barPack.labels,
+                datasets: [
+                    {
+                        label: `Befolkning i ${regPick.name}`,
+                        data: barPack.popTot,
+                        yAxisID: "y",
+                        borderColor: "#002060",
+                        backgroundColor: "#002060",
+                        borderWidth: 3.4,
+                        pointRadius: 1.5,
+                        pointHoverRadius: 4,
+                        tension: 0.12,
+                        fill: false
+                    },
+                    {
+                        label: "Byggande per capita",
+                        data: barPack.farPerCap,
+                        yAxisID: "y1",
+                        borderColor: "#7faec9",
+                        backgroundColor: "#7faec9",
+                        borderWidth: 3.0,
+                        pointRadius: 2.2,
+                        pointHoverRadius: 5,
+                        tension: 0.12,
+                        fill: false
+                    },
+                    {
+                        label: "Trendlinje byggande/capita",
+                        data: trendObj.vals,
+                        yAxisID: "y1",
+                        borderColor: "#dc2626",
+                        backgroundColor: "#dc2626",
+                        borderDash: [2, 5],
+                        borderWidth: 3.0,
+                        pointRadius: 0,
+                        pointHoverRadius: 0,
+                        tension: 0.25,
+                        fill: false
+                    }
+                ]
+            } : { labels: [], datasets: [] },
+            options: opts1
+        });
+    } else {
+        let firstPlotIdx = rollLkpg.rArr.findIndex((v, i) => i >= first2010QIdx && (v !== null || rollComp.rArr[i] !== null || rollRik.rArr[i] !== null));
+        if (firstPlotIdx < 0) firstPlotIdx = first2010QIdx;
+        const lbls1 = qPeriods.slice(firstPlotIdx);
+        const isR2Mode = (chartModes.rel_6b_c1 === "r2");
+
+        const pickArr = (obj) => (isR2Mode ? obj.r2Arr : obj.rArr).slice(firstPlotIdx);
+        const critPos = rollLkpg.critArr.slice(firstPlotIdx);
+        const critNeg = critPos.map(v => (v !== null ? -v : null));
+
+        document.getElementById("chart1-title").textContent =
+            `${isR2Mode ? "Rullande förklaringsgrad (R² %)" : "Rullande korrelation (r)"} – ${fDec(effWinQ / 4, 1)}-årsfönster vid lag ${lagLbl}`;
+        document.getElementById("chart1-sub").textContent =
+            `Varje punkt visar sambandet under de föregående ${effWinQ} kvartalen t.o.m. angivet kvartal (${modeTxt})`;
+
+        const c1Datasets = [
+            { label: "Linköping",         data: pickArr(rollLkpg), borderColor: COLORS.lkpg, backgroundColor: COLORS.lkpg, borderWidth: 2.8, pointRadius: 0, tension: 0.18 },
+            { label: compSpec.label,      data: pickArr(rollComp), borderColor: COLORS.comp, backgroundColor: COLORS.comp, borderWidth: 2.2, pointRadius: 0, tension: 0.18 },
+            { label: "Östergötlands län", data: pickArr(rollLan),  borderColor: COLORS.lan,  backgroundColor: COLORS.lan,  borderWidth: 1.7, borderDash: [4, 3], pointRadius: 0, tension: 0.18 },
+            { label: "Hela riket",        data: pickArr(rollRik),  borderColor: COLORS.rik,  backgroundColor: COLORS.rik,  borderWidth: 1.7, borderDash: [6, 4], pointRadius: 0, tension: 0.18 }
+        ];
+        if (!isR2Mode) {
+            c1Datasets.push(
+                { label: "+95 % brusgräns", data: critPos, borderColor: "rgba(180, 83, 9, 0.55)", borderDash: [5, 4], borderWidth: 1.3, pointRadius: 0, fill: false },
+                { label: "−95 % brusgräns", data: critNeg, borderColor: "rgba(180, 83, 9, 0.55)", borderDash: [5, 4], borderWidth: 1.3, pointRadius: 0, fill: false }
+            );
+        }
+
+        const opts1 = baseChartOptions(isR2Mode ? "Förklaringsgrad R² (%)" : "Rullande korrelation (r)");
+        opts1.scales.y = isR2Mode
+            ? { ...(opts1.scales.y || {}), min: 0, max: 100 }
+            : { ...(opts1.scales.y || {}), min: -1, max: 1 };
+
+        drawChart1({
+            type: "line",
+            data: { labels: lbls1, datasets: c1Datasets },
+            options: opts1
+        });
+    }
 
     // Diagram 2
     const COMP_GOLD   = "#fbbf24";
@@ -5516,7 +5972,108 @@ function renderRelRolling(compSpec, qPeriods, packs, popIdxMap, secIdxMap, secDa
     const epLabels = epLkpg.map(e => e.label);
     const trendTag = rel6bTrendMode === "diff" ? " • Trendrensade vändpunkter" : "";
 
-    if (chartModes.rel_6b_c2 === "bal_ratio") {
+    if (chartModes.rel_6b_c2 === "pop_comp_far") {
+        const rs = rawSeries || {};
+        const regPick = rel6bCompChartRegion === "comp"
+            ? { name: compProse, popS: rs.popComp, houS: rs.houComp }
+            : (rel6bCompChartRegion === "lan"
+                ? { name: "Östergötlands län", popS: rs.popLan, houS: rs.houLan }
+                : (rel6bCompChartRegion === "rik"
+                    ? { name: "Hela riket", popS: rs.popRik, houS: rs.houRik }
+                    : { name: "Linköping", popS: rs.popLkpg, houS: rs.houLkpg }));
+
+        const barPack = rel6bBuildAnnualRollingBars(
+            regPick.popS, regPick.houS, DATA.pop.periods || [], DATA.hou.periods || [], popIdxMap
+        );
+
+        document.getElementById("chart2-title").textContent =
+            `${regPick.name}: Befolkningskomponenter & färdigställda bostäder (helår / senaste R12)`;
+        document.getElementById("chart2-sub").textContent =
+            `Staplade staplar = födelseöverskott, inrikes & utrikes flyttnetto (R12) • Svart linje = färdigställda bostäder (R4)`;
+
+        const opts2 = baseChartOptions("Antal");
+        opts2.scales.x = { ...(opts2.scales.x || {}), stacked: true };
+        opts2.scales.y = {
+            ...(opts2.scales.y || {}),
+            stacked: true,
+            grace: "6%",
+            grid: {
+                ...(opts2.scales.y && opts2.scales.y.grid ? opts2.scales.y.grid : {}),
+                color: (ctx) => (ctx.tick && ctx.tick.value === 0) ? "rgba(15, 23, 42, 0.42)" : "rgba(0,0,0,0.06)"
+            }
+        };
+        opts2.plugins = opts2.plugins || {};
+        opts2.plugins.legend = { ...(opts2.plugins.legend || {}), position: "bottom" };
+        opts2.plugins.tooltip = {
+            mode: "index",
+            intersect: false,
+            callbacks: {
+                label: (item) => {
+                    const v = item.parsed.y;
+                    if (v === null || v === undefined) return "";
+                    const idx = item.dataIndex;
+                    if (item.dataset.type === "line") {
+                        const span = barPack ? ` (${barPack.houSpans[idx]})` : "";
+                        return `${item.dataset.label}: ${fInt(v)} st${span}`;
+                    }
+                    return `${item.dataset.label}: ${fInt(v, true)} pers`;
+                },
+                footer: (items) => {
+                    if (!items || !items.length || !barPack) return "";
+                    const idx = items[0].dataIndex;
+                    const sumPop = (barPack.fod[idx] || 0) + (barPack.inNet[idx] || 0) + (barPack.utNet[idx] || 0);
+                    return `Summa komponenter (${barPack.popSpans[idx]}): ${fInt(sumPop, true)} pers`;
+                }
+            }
+        };
+
+        drawChart2({
+            type: "bar",
+            data: barPack ? {
+                labels: barPack.labels,
+                datasets: [
+                    {
+                        label: "Födelseöverskott",
+                        data: barPack.fod,
+                        backgroundColor: "#007a87",
+                        borderColor: "#005f6b",
+                        borderWidth: 1,
+                        order: 2
+                    },
+                    {
+                        label: "Inrikes flyttnetto",
+                        data: barPack.inNet,
+                        backgroundColor: "#d8edf3",
+                        borderColor: "#7ea6b2",
+                        borderWidth: 1.2,
+                        order: 2
+                    },
+                    {
+                        label: "Utrikes flyttnetto",
+                        data: barPack.utNet,
+                        backgroundColor: "#ffc000",
+                        borderColor: "#d9a300",
+                        borderWidth: 1,
+                        order: 2
+                    },
+                    {
+                        type: "line",
+                        label: "Färdigställda bostäder",
+                        data: barPack.far,
+                        borderColor: "#111827",
+                        backgroundColor: "#111827",
+                        borderWidth: 3.6,
+                        pointRadius: 2.5,
+                        pointHoverRadius: 5,
+                        tension: 0.12,
+                        fill: false,
+                        order: 0
+                    }
+                ]
+            } : { labels: [], datasets: [] },
+            options: opts2
+        });
+    } else if (chartModes.rel_6b_c2 === "bal_ratio") {
         let bStart = balLkpg.ratio.findIndex((v, i) => i >= first2010QIdx && v !== null);
         if (bStart < 0) bStart = first2010QIdx;
         const bLbls = qPeriods.slice(bStart);
@@ -14302,20 +14859,38 @@ function renderEmpStatusDag(compSpec, horizon, histLen, activeIdx, basData, secD
         defaultSort: "kvot",
         cardSortKeys: ["pctDag", "grad", "kvot", "dagNow"],
         compLabel: compProse,
-        compVals: { pctDag: stC.pctDag, grad: stC.gradNow, kvot: stC.kvotNow, netto: stC.nettoNow, dagNow: stC.dagNow },
+        compVals: {
+            pctDag: stC.pctDag,
+            grad: stC.gradNow,
+            kvot: stC.kvotNow,
+            netto: stC.nettoNow,
+            dagNow: stC.dagNow,
+            nattNow: stC.nattNow
+        },
         metrics: [
-            { key: "kvot",   label: "Arbetsplatskvot (Dag/Natt %)", short: "Arb.kvot %", fmt: v => fDec(v, 1, false, " %") },
-            { key: "grad",   label: `Sysselsättningsgrad (${basAgeLbl})`, short: "Syss.grad %", fmt: v => fDec(v, 1, false, " %") },
-            { key: "pctDag", label: "Jobbtillväxt dagbefolkning (%)", short: "Jobbutv. %", fmt: v => fDec(v, 2, true, " %") },
-            { key: "netto",  label: "Inpendlingsöverskott (Dag − Natt)", short: "Nettopendl.", fmt: v => fInt(v, true) },
-            { key: "dagNow", label: "Dagbefolkning (antal)", short: "Dagbef.", fmt: v => fInt(v) }
+            { key: "kvot",    label: "Arbetsplatskvot (Dag/Natt %)", short: "Arb.kvot %",  fmt: v => fDec(v, 1, false, " %") },
+            { key: "grad",    label: `Sysselsättningsgrad (${basAgeLbl})`, short: "Syss.grad %", fmt: v => fDec(v, 1, false, " %") },
+            { key: "pctDag",  label: "Jobbtillväxt dagbefolkning (%)", short: "Jobbutv. %",  fmt: v => fDec(v, 2, true, " %") },
+            { key: "netto",   label: "Inpendlingsöverskott (Dag − Natt)", short: "Nettopendl.", fmt: v => fInt(v, true) },
+            { key: "dagNow",  label: "Dagbefolkning (antal)", short: "Dagbef.", fmt: v => fInt(v) },
+            { key: "nattNow", label: "Nattbefolkning (antal)", short: "Nattbef.", fmt: v => fInt(v) }
         ],
-        columns: [
-            { key: "kvot",   short: "Kvot %",  fmt: v => fDec(v, 1, false, " %") },
-            { key: "grad",   short: "Grad %",  fmt: v => fDec(v, 1, false, " %") },
-            { key: "pctDag", short: "Utv. %",  fmt: v => fDec(v, 2, true, " %") },
-            { key: "netto",  short: "Netto",   fmt: v => fInt(v, true) }
-        ],
+        columns: (sortKey) => {
+            if (sortKey === "dagNow" || sortKey === "nattNow") {
+                return [
+                    { key: "nattNow", short: "Nattbef.", fmt: v => fInt(v) },
+                    { key: "dagNow",  short: "Dagbef.",  fmt: v => fInt(v) },
+                    { key: "netto",   short: "Netto",    fmt: v => fInt(v, true) },
+                    { key: "kvot",    short: "Kvot %",   fmt: v => fDec(v, 1, false, " %") }
+                ];
+            }
+            return [
+                { key: "kvot",   short: "Kvot %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "grad",   short: "Grad %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "pctDag", short: "Utv. %", fmt: v => fDec(v, 2, true, " %") },
+                { key: "netto",  short: "Netto",  fmt: v => fInt(v, true) }
+            ];
+        },
         buildRows: () => {
             const skrMap = DATA.skr_groups || {};
             const secMap = (typeof secData !== "undefined" && secData && secData.series) ? secData.series : {};
@@ -14325,7 +14900,14 @@ function renderEmpStatusDag(compSpec, horizon, histLen, activeIdx, basData, secD
                 return {
                     code, name: getRegionDisplayName(code), skrCode: skrMap[code] || "–",
                     pop: getLatestMuniPop(code),
-                    vals: { kvot: st.kvotNow, grad: st.gradNow, pctDag: st.pctDag, netto: st.nettoNow, dagNow: st.dagNow }
+                    vals: {
+                        kvot: st.kvotNow,
+                        grad: st.gradNow,
+                        pctDag: st.pctDag,
+                        netto: st.nettoNow,
+                        dagNow: st.dagNow,
+                        nattNow: st.nattNow
+                    }
                 };
             });
         }
@@ -15833,6 +16415,7 @@ function buildSniShiftNoteHtml(eventsMap, minIdx, maxIdx) {
 // FLIK 4C: NÄRINGSGRENAR SNI 2007 (15–74 ÅR) – ÖVERSIKT, UTVALDA TRENDER & GRUPPERING
 // ------------------------------------------------------------------------------
 function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan, sniRik) {
+    ensureShortSniMeta();
     const periods = DATA.sni.periods;
     const nPer = periods.length;
     const baseIdx = getBaseIdxMonthly(periods, activeIdx, horizon);
@@ -15842,7 +16425,7 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
     const startIdx = Math.max(0, activeIdx - histLen + 1);
     const sliceP = periods.slice(startIdx, activeIdx + 1);
     const compProse = proseRegionName(compSpec.label);
-
+        
     function calcSniArrayStats(s, keysArr) {
         const arr = (keysArr.length === 1) ? s[keysArr[0]] : sumKeysInSeries(s, keysArr, nPer);
         const totNow = s.sni_tot[activeIdx];
@@ -15871,8 +16454,10 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
     }
     sniInitialSelectionDone = true;
     const selKeys = Array.from(selectedSniKeys);
-    const selMeta = DATA.sni_meta.filter(bm => selectedSniKeys.has(bm.key));
-    const grpLabel = describeSelectedSni(selKeys);
+    const selMeta = DATA.sni_meta
+        .filter(bm => selectedSniKeys.has(bm.key))
+        .map(bm => ({ ...bm, short: shortSniName(bm.short || bm.label, 30) }));
+    const grpLabel = shortSniName(describeSelectedSni(selKeys), 42);
 
     function joinShareRefs(cShare, lanShare, rikShare) {
         const refs = [`<strong>${fDec(cShare, 1, false, " %")}</strong> i ${compProse}`];
@@ -16052,6 +16637,8 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
         document.getElementById("analysis-body").innerHTML =
             `<p>Ingen näringsgren är för närvarande vald. Kryssa i en eller flera branscher i panelen ovan eller klicka på ett snabbval för att visa diagram och tabell.</p>`;
         renderKpiCards([]);
+        const dEmpty = document.getElementById("rel-kpi-drawer");
+        if (dEmpty) dEmpty.style.display = "none";
         document.getElementById("chart1-title").textContent = "Ingen näringsgren vald";
         document.getElementById("chart1-sub").textContent = "Kryssa i minst en näringsgren ovan";
         document.getElementById("chart2-title").textContent = "Ingen näringsgren vald";
@@ -16293,6 +16880,81 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
             diff: r.diff,
             sub: `${fInt(r.diff, true)} pers (${fDec(r.pct, 2, true, " %")}) | Andel: ${fDec(r.shareNow, 1, false, " %")}`
         })));
+        const trendMetrics = [];
+        const trendCardKeys = [];
+        kpiPicked.forEach((r, idx) => {
+            const shKey = `b${idx}_share`;
+            const pcKey = `b${idx}_pct`;
+            const bShort = shortSniName(r.bm.short, 18);
+            trendMetrics.push(
+                { key: shKey, label: `Andel i ${r.bm.short} (%)`, short: `Andel: ${bShort}`, fmt: v => fDec(v, 1, false, " %") },
+                { key: pcKey, label: `Utveckling i ${r.bm.short} (%)`, short: `Utv.: ${bShort}`, fmt: v => fDec(v, 2, true, " %") }
+            );
+            trendCardKeys.push(shKey);
+        });
+        if (pickedRowsL.length > 1) {
+            trendMetrics.push(
+                { key: "grp_share", label: `Samlad andel utvalda (${pickedRowsL.length} st) (%)`, short: "Samlad andel %", fmt: v => fDec(v, 1, false, " %") },
+                { key: "grp_pct",   label: `Samlad utveckling utvalda (%)`, short: "Samlad utv. %", fmt: v => fDec(v, 2, true, " %") }
+            );
+        }
+        while (trendCardKeys.length < 4) trendCardKeys.push(trendCardKeys[0] || "grp_share");
+
+        attachCommonKpiRanking({
+            viewKey: "tab4_sni_multi",
+            title: `Utvalda näringsgrenar – ${humanPeriod(pNow)}`,
+            subtitle: `Alla 290 kommuner • Jämförelseperiod: ${horizonLabelText(horizon, false, pBase)}`,
+            noticeHtml: `<div style="color:#dc2626; margin-top:3px;"><strong>OBS!</strong> Välj vilken av de utvalda branscherna tabellen ska sorteras på med knapparna nedan.</div>`,
+            defaultSort: trendCardKeys[0] || "grp_share",
+            cardSortKeys: trendCardKeys,
+            metrics: trendMetrics,
+            columns: (sortKey) => {
+                const m = String(sortKey).match(/^b(\d+)_/);
+                if (m) {
+                    const idx = Number(m[1]);
+                    return [
+                        { key: `b${idx}_share`, short: "Andel %",   fmt: v => fDec(v, 1, false, " %") },
+                        { key: `b${idx}_pct`,   short: "Förändr. %",fmt: v => fDec(v, 2, true, " %") },
+                        { key: `b${idx}_now`,   short: "Syssels.",  fmt: v => fInt(v) },
+                        { key: "tot_now",       short: "Tot. dagb.",fmt: v => fInt(v) }
+                    ];
+                }
+                return [
+                    { key: "grp_share", short: "Saml. %",    fmt: v => fDec(v, 1, false, " %") },
+                    { key: "grp_pct",   short: "Saml. utv.", fmt: v => fDec(v, 2, true, " %") },
+                    { key: "grp_now",   short: "Saml. ant.", fmt: v => fInt(v) },
+                    { key: "tot_now",   short: "Tot. dagb.", fmt: v => fInt(v) }
+                ];
+            },
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const sniMap = (DATA.sni && DATA.sni.series) ? DATA.sni.series : {};
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && sniMap[c]).map(code => {
+                    const s = sniMap[code];
+                    const tot = calcSniArrayStats(s, ["sni_tot"]);
+                    const grp = calcSniArrayStats(s, selKeys);
+                    const vals = {
+                        tot_now: tot.nowVal,
+                        grp_share: grp.shareNow,
+                        grp_pct: grp.pct,
+                        grp_now: grp.nowVal
+                    };
+                    kpiPicked.forEach((r, idx) => {
+                        const st = calcSniArrayStats(s, [r.bm.key]);
+                        vals[`b${idx}_share`] = st.shareNow;
+                        vals[`b${idx}_pct`]   = st.pct;
+                        vals[`b${idx}_now`]   = st.nowVal;
+                    });
+                    return {
+                        code,
+                        name: getRegionDisplayName(code),
+                        skrCode: skrMap[code] || "–",
+                        pop: getLatestMuniPop(code),
+                        vals
+                    };
+                });
+            }
+        });
 
         const isCount = (chartModes.emp_sni_sel_c1 === "count");
         const sniC1Labels = isSameMo ? moMeta.labels : sliceP;
@@ -16422,6 +17084,55 @@ function renderEmpSni(compSpec, horizon, histLen, activeIdx, sniL, sniC, sniLan,
             { cls: "highlight-lan",  title: `Östergötlands län`, val: fInt(gLan.nowVal), diff: gLan.diff, sub: `${fInt(gLan.diff, true)} pers (${fDec(gLan.pct, 2, true, " %")}) | Andel: ${fDec(gLan.shareNow, 1, false, " %")}` },
             { cls: "highlight-rik",  title: `Hela riket`, val: fInt(gRik.nowVal), diff: gRik.diff, sub: `${fInt(gRik.diff, true)} pers (${fDec(gRik.pct, 2, true, " %")}) | Andel: ${fDec(gRik.shareNow, 1, false, " %")}` }
         ]);
+        attachCommonKpiRanking({
+            viewKey: "tab4_sni_group",
+            title: `${grpLabel} – ${humanPeriod(pNow)}`,
+            subtitle: `Alla 290 kommuner • ${horizonLabelText(horizon, false, pBase)}`,
+            defaultSort: gL.diff !== null ? "pct" : "share",
+            cardSortKeys: ["pct", "share", "diff", "nowVal"],
+            compLabel: compProse,
+            compVals: {
+                pct: gC.pct,
+                share: gC.shareNow,
+                diff: gC.diff,
+                nowVal: gC.nowVal
+            },
+            metrics: [
+                { key: "pct",    label: "Förändring i gruppen (%)",     short: "Förändr. %",  fmt: v => fDec(v, 2, true, " %") },
+                { key: "share",  label: "Branschandel av dagbef. (%)",  short: "Andel %",     fmt: v => fDec(v, 1, false, " %") },
+                { key: "diff",   label: "Förändring (antal syss.)",     short: "Antal +/−",   fmt: v => fInt(v, true) },
+                { key: "nowVal", label: "Sysselsatta i gruppen (antal)",short: "Sysselsatta", fmt: v => fInt(v) },
+                { key: "totPct", label: "Total dagbef. utveckling (%)", short: "Tot. utv. %", fmt: v => fDec(v, 2, true, " %") }
+            ],
+            columns: [
+                { key: "share",  short: "Andel %",    fmt: v => fDec(v, 1, false, " %") },
+                { key: "pct",    short: "Förändr. %", fmt: v => fDec(v, 2, true, " %") },
+                { key: "diff",   short: "Antal +/−",  fmt: v => fInt(v, true) },
+                { key: "nowVal", short: "Syssels.",   fmt: v => fInt(v) }
+            ],
+            buildRows: () => {
+                const skrMap = DATA.skr_groups || {};
+                const sniMap = (DATA.sni && DATA.sni.series) ? DATA.sni.series : {};
+                return Object.keys(DATA.municipalities || {}).filter(c => c.length === 4 && sniMap[c]).map(code => {
+                    const s = sniMap[code];
+                    const grp = calcSniArrayStats(s, selKeys);
+                    const tot = calcSniArrayStats(s, ["sni_tot"]);
+                    return {
+                        code,
+                        name: getRegionDisplayName(code),
+                        skrCode: skrMap[code] || "–",
+                        pop: getLatestMuniPop(code),
+                        vals: {
+                            pct: grp.pct,
+                            share: grp.shareNow,
+                            diff: grp.diff,
+                            nowVal: grp.nowVal,
+                            totPct: tot.pct
+                        }
+                    };
+                });
+            }
+        });
 
         const isCount = (chartModes.emp_sni_sel_c1 === "count");
         const sniC1Labels = isSameMo ? moMeta.labels : sliceP;
